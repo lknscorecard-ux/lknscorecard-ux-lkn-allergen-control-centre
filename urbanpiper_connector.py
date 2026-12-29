@@ -621,6 +621,27 @@ def prepare_chromium() -> None:
     threading.Thread(target=install, name="lkn-chromium-setup", daemon=True).start()
 
 
+COUNTRY_PICKER_SELECTOR = "button[role='combobox']:visible"
+
+
+def international_number(value: str) -> str:
+    """Return +digits for a mobile number typed with its country code, otherwise nothing."""
+    compact = re.sub(r"[\s().-]", "", str(value or ""))
+    compact = re.sub(r"^00", "+", compact)
+    return compact if re.fullmatch(r"\+\d{8,15}", compact) else ""
+
+
+def match_country_code(number: str, labels: list[str]) -> tuple[int, str] | None:
+    """Find the listed country whose code is the longest match for +number."""
+    best: tuple[int, str] | None = None
+    for index, label in enumerate(labels):
+        found = re.search(r"\+\d+", str(label or ""))
+        code = found.group(0) if found else ""
+        if code and number.startswith(code) and (best is None or len(code) > len(best[1])):
+            best = (index, code)
+    return best
+
+
 class _UrbanPiperBrowserSession:
     """Visible persistent browser session for UrbanPiper Atlas."""
 
@@ -906,8 +927,10 @@ class _UrbanPiperBrowserSession:
                     aria = str(attrs.get("aria") or "").casefold()
                     if field_type == "password" or any(token in label_lower for token in ("password", "passcode", "secret")):
                         label_text = "Password"
-                    elif "email" in label_lower and any(token in label_lower for token in ("phone", "mobile")):
-                        label_text = "Email or mobile number"
+                    elif name == "email_mobile" or (
+                        "email" in label_lower and any(token in label_lower for token in ("phone", "mobile"))
+                    ) or ("@" in placeholder and "999" in placeholder):
+                        label_text = "Email or mobile number (with country code, for example +91)"
                     elif field_type == "email" or autocomplete == "email" or "email" in label_lower:
                         label_text = "Email address"
                     elif any(token in label_lower for token in ("otp", "one time", "verification code", "authenticator")):
@@ -1002,6 +1025,9 @@ class _UrbanPiperBrowserSession:
                 raise UrbanPiperConnectionError("That control is not an editable login field.")
             locator.fill(value, timeout=self.timeout_ms)
             self.page.wait_for_timeout(250)
+            number = international_number(value)
+            if number:
+                self._split_country_code(frame, locator, number)
         except UrbanPiperConnectionError:
             raise
         except Exception as exc:
@@ -1009,6 +1035,30 @@ class _UrbanPiperBrowserSession:
                 "The selected login field is no longer available. Refresh the hosted browser controls and try again."
             ) from exc
         return self.page_status()
+
+    def _split_country_code(self, frame: Any, field: Any, number: str) -> None:
+        """Choose the number's country and leave only its local digits in the field.
+
+        UrbanPiper preselects a country from the server's location and rejects a
+        number that still contains its country code.
+        """
+        picker = frame.locator(COUNTRY_PICKER_SELECTOR)
+        if picker.count() != 1:
+            return
+        picker.click(timeout=self.timeout_ms)
+        options = frame.locator("[role='option']")
+        options.first.wait_for(state="visible", timeout=5000)
+        chosen = match_country_code(number, options.all_text_contents())
+        if chosen is None:
+            self.page.keyboard.press("Escape")
+            raise UrbanPiperConnectionError(
+                "UrbanPiper does not list the country code of that mobile number. Sign in with your email instead."
+            )
+        index, code = chosen
+        options.nth(index).click(timeout=self.timeout_ms)
+        self.page.wait_for_timeout(250)
+        field.fill(number[len(code):], timeout=self.timeout_ms)
+        self.page.wait_for_timeout(250)
 
     def remote_submit_active_form(self, field_keys: list[str]) -> dict[str, Any]:
         """Submit the actual UrbanPiper login form associated with a detected visible field.
