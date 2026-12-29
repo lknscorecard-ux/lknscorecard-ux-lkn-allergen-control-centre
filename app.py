@@ -10,6 +10,7 @@ import os
 import threading
 import uuid
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -29,6 +30,7 @@ from app_utils import (
 from batch_publish import MAX_ITEMS_PER_RUN, completion_label, keep_existing_warnings, keys_to_select, live_identity, run_batch
 from menu_batch import MenuBatchError, plan_menu_run
 from google_sheets_source import GoogleSheetsSourceError, GoogleSheetsWorkbook
+from master_sheet_notes import connect_master_sheet, publish_note, write_publish_notes
 from urbanpiper_connector import (
     UrbanPiperBrowserConnector,
     prepare_chromium,
@@ -39,6 +41,7 @@ from urbanpiper_connector import (
     item_name_matches_live_title,
 )
 
+MASTER_SOURCE_LABEL = "LKN Master Allergen Google Sheet"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WORKBOOK = os.path.join(APP_DIR, "LKN_Demo_Data.xlsx")
 LKN_LOGO_B64_PATH = os.path.join(APP_DIR, "assets", "lkn_logo.webp.b64")
@@ -503,6 +506,7 @@ st.set_page_config(
 for applied_key in st.session_state.pop("applied_rows", []):
     st.session_state[f"row_select_{applied_key}"] = False
     st.session_state[f"row_decision_{applied_key}"] = "No change"
+    st.session_state.pop("review_table", None)
 for kept_key in list(st.session_state):
     if str(kept_key).startswith(
         ("row_select_", "row_decision_", "row_note_", "publish_queue_select_", "reviewer_batch")
@@ -755,6 +759,42 @@ def get_google_sheets_source_config():
     if not master_id:
         return "", json.dumps(service_account_info, sort_keys=True), ""
     return master_id, json.dumps(service_account_info, sort_keys=True), ""
+
+
+@st.cache_resource(show_spinner=False)
+def cached_master_sheet(spreadsheet_id: str, service_account_json: str):
+    return connect_master_sheet(spreadsheet_id, json.loads(service_account_json))
+
+
+def save_master_sheet_notes(items: list[tuple[str, dict, dict]]) -> str:
+    """Note verified results in the master sheet; return a message when something needs attention."""
+    entries = [
+        {"key": key, "record": rec, "note": note}
+        for key, rec, payload in items
+        if (note := publish_note(payload))
+    ]
+    if not entries or source_label != MASTER_SOURCE_LABEL:
+        return ""
+    try:
+        outcome = write_publish_notes(
+            cached_master_sheet(master_spreadsheet_id, source_service_account_json), entries
+        )
+    except Exception as exc:
+        email = json.loads(source_service_account_json or "{}").get("client_email", "the app's service account")
+        return (
+            "The master sheet could not be updated. Publishing itself is not affected. Share the LKN Master "
+            f"Allergen Control Sheet with {email} as Editor, then use Update master sheet. ({type(exc).__name__})"
+        )
+    notes = {entry["key"]: entry["note"] for entry in entries}
+    done = st.session_state.setdefault("master_sheet_notes", {})
+    done.update({key: notes[key] for key in outcome["written"] + outcome["skipped"]})
+    if outcome["skipped"]:
+        names = [entry["record"]["item"] for entry in entries if entry["key"] in outcome["skipped"]]
+        return (
+            "Not noted in the master sheet, because the row has moved or its Middleware action cell already "
+            "holds other text: " + ", ".join(names[:5]) + ("…" if len(names) > 5 else "") + "."
+        )
+    return ""
 
 
 def refresh_google_sheets_decisions():
@@ -1167,10 +1207,10 @@ try:
             master_spreadsheet_id,
             source_service_account_json,
         )
-        source_label = "LKN Master Allergen Google Sheet"
+        source_label = MASTER_SOURCE_LABEL
         source_notice = (
             "Live data is being read directly from the LKN master Google Sheet. "
-            "The master source is read-only; reviewer decisions and audit events are stored separately. "
+            "Publish results are noted in its Middleware action / mapping column. "
             "Included workbook tabs are controlled by Workbook tab scope."
         )
         summary["source_file"] = source_label
@@ -1410,12 +1450,15 @@ def show_publish_banner() -> None:
         st.warning("**Not published. Their live tags were not changed.**\n\n" + lines(("not_changed", "not_started")))
     if st.button("Dismiss", key="publish_banner_dismiss"):
         st.session_state.pop("publish_banner", None)
+        st.session_state.pop("master_sheet_message", None)
         st.rerun()
 
 
 if active_workspace == "Publish":
     st.markdown("#### Publish approved items")
     show_publish_banner()
+    if st.session_state.get("master_sheet_message"):
+        st.warning(st.session_state["master_sheet_message"])
     st.caption(
         "Final allergen approval happens once in Decisions · Review & Decide. "
         "Select an already-approved item here, confirm its aggregator scope, then publish."
@@ -1665,10 +1708,13 @@ if active_workspace == "Publish":
     publish_type = st.radio(
         "Workflow",
         options=["All", "Product", "Modifier"],
-        format_func=lambda kind: f"{kind if kind == 'All' else kind + 's'} ({type_counts[kind]})",
+        format_func=lambda kind: kind if kind == "All" else kind + "s",
         horizontal=True,
         key="publish_item_type",
         help="Products are updated in Atlas → Menu → Items. Modifiers are updated in Atlas → Menu → Modifiers, matched by POS ID.",
+    )
+    st.caption(
+        f"In the queue: {type_counts['All']} · Products: {type_counts['Product']} · Modifiers: {type_counts['Modifier']}"
     )
     shown_candidates = [rec for rec in publish_candidates if publish_type in ("All", rec["item_type"])]
 
@@ -1928,37 +1974,111 @@ if active_workspace == "Publish":
                             text=f"Publishing {position + 1} of {len(batch_jobs)}: {job['record']['item']}…",
                         ),
                     )
+                    finished = {
+                        (r["plu"], r["item"]) for r in st.session_state["publish_banner"]
+                        if r["outcome"] in ("published", "already_correct")
+                    }
+                    with st.spinner("Updating the master sheet…"):
+                        st.session_state["master_sheet_message"] = save_master_sheet_notes([
+                            (job["key"], job["record"], st.session_state["review_decisions"].get(job["key"], {}))
+                            for job in batch_jobs
+                            if (live_identity(job["record"])[0], job["record"]["item"]) in finished
+                        ])
                     st.rerun()
         else:
             st.info("Tick one or more approved items above to review their live Atlas comparison and publish scope.")
 
     if already_verified:
-        st.markdown(f"##### Completed · {len(already_verified)}")
-        st.caption("Every required allergen tag was confirmed live in Atlas for the aggregators shown.")
+        show_completed = st.toggle(
+            "Show completed items", key="show_completed",
+            help="Completed items stay out of the queue. Open the list to search them or check one again.",
+        )
+        st.caption(f"✅ {len(already_verified)} completed")
+        if show_completed:
+            st.caption("Every required allergen tag was confirmed live in Atlas for the aggregators shown.")
+            completed = []
+            for rec in already_verified:
+                key = review_key(rec)
+                payload = st.session_state["review_decisions"].get(key, {})
+                try:
+                    finished_at = datetime.fromisoformat(str(payload.get("urbanpiper_last_readback_at")))
+                except ValueError:
+                    finished_at = None
+                completed.append((finished_at, key, rec, payload))
+            completed.sort(key=lambda row: row[0].timestamp() if row[0] else 0, reverse=True)
 
-        def requeue(key):
-            st.session_state["publish_requeued"].add(key)
-
-        for rec in already_verified:
-            key = review_key(rec)
-            payload = st.session_state["review_decisions"].get(key, {})
-            item_col, status_col, again_col = st.columns([3, 5, 1.2], vertical_alignment="center")
-            item_col.markdown(
-                f"<div class='lkn-item-name'>{html.escape(str(rec['item']))}</div>"
-                f"<div class='lkn-cell'>{html.escape(str(rec['item_type']))} · {html.escape(live_identity(rec)[0])}</div>",
-                unsafe_allow_html=True,
+            period_col, find_col, sheet_col = st.columns([1.2, 2.4, 1.4], vertical_alignment="bottom")
+            period = period_col.selectbox(
+                "Completed in", ["Last 24 hours", "Last 7 days", "Any time"], key="completed_period"
             )
-            status_col.success(
-                f"**{completion_label(payload)}** · {', '.join(payload.get('urbanpiper_aggregator_scope') or [])}",
-                icon="✅",
-            )
-            again_col.button(
-                "Check again",
-                key=f"requeue_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}",
-                on_click=requeue,
-                args=(key,),
+            find = find_col.text_input(
+                "Find a completed item", placeholder="Item name, PLU or menu…", key="completed_search"
+            ).strip().casefold()
+            hours = {"Last 24 hours": 24, "Last 7 days": 168}.get(period)
+            now = datetime.now().astimezone()
+            listed = [
+                row for row in completed
+                if (hours is None or find or (row[0] and (now - row[0]).total_seconds() <= hours * 3600))
+                and find in f"{row[2]['item']} {row[2]['plu']} {row[2]['brand_tab']}".casefold()
+            ]
+            noted = st.session_state.get("master_sheet_notes", {})
+            unnoted = [
+                (key, rec, payload) for _at, key, rec, payload in completed
+                if publish_note(payload) not in (str(rec.get("middleware_action") or "").strip(), noted.get(key))
+            ]
+            if source_label == MASTER_SOURCE_LABEL and sheet_col.button(
+                f"Update master sheet ({len(unnoted)})" if unnoted else "Master sheet up to date",
+                key="update_master_sheet",
+                disabled=not unnoted,
                 use_container_width=True,
-                help="Put this item back in the publish queue, for example after a warning's removal is confirmed.",
+                help="Writes the result of each completed item in the Middleware action / mapping column.",
+            ):
+                with st.spinner("Updating the master sheet…"):
+                    st.session_state["master_sheet_message"] = save_master_sheet_notes(unnoted)
+                st.rerun()
+
+            if listed:
+                st.dataframe(
+                    [{
+                        "Item": rec["item"],
+                        "PLU": live_identity(rec)[0],
+                        "Menu tab": rec["brand_tab"],
+                        "Type": rec["item_type"],
+                        "Result": completion_label(payload),
+                        "Aggregators": ", ".join(payload.get("urbanpiper_aggregator_scope") or []),
+                        "Completed": at.astimezone(ZoneInfo("Europe/London")).strftime("%d %b %Y, %H:%M") if at else "—",
+                        "Approved by": payload.get("reviewer", ""),
+                    } for at, _key, rec, payload in listed],
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(40 + 35 * len(listed), 390),
+                )
+                st.caption(f"Showing {len(listed)} of {len(completed)}. Times are UK time.")
+            else:
+                st.info("No completed items match. Choose a longer period or clear the search.")
+
+            completed_names = {
+                key: f"{rec['item']} · {live_identity(rec)[0]} · {rec['brand_tab']}" for _at, key, rec, _p in completed
+            }
+
+            def requeue_chosen():
+                st.session_state["publish_requeued"].update(st.session_state["completed_requeue"])
+                st.session_state["completed_requeue"] = []
+
+            again_col, button_col = st.columns([3.6, 1.4], vertical_alignment="bottom")
+            chosen_again = again_col.multiselect(
+                "Check items again",
+                list(completed_names),
+                format_func=completed_names.get,
+                key="completed_requeue",
+                placeholder="Choose items to put back in the publish queue",
+            )
+            button_col.button(
+                "Put back in the queue",
+                key="completed_requeue_button",
+                on_click=requeue_chosen,
+                disabled=not chosen_again,
+                use_container_width=True,
             )
 
     st.markdown("---")
@@ -2072,9 +2192,17 @@ elif active_workspace == "Review & Decide":
         st.session_state["review_brand_filter_version"] = "all-brands-default-v1"
     if st.session_state.get("selected_review_brand") not in review_brand_options:
         st.session_state["selected_review_brand"] = "All brands"
+
+    def show_all_items():
+        """A newly chosen brand or menu starts with every one of its items."""
+        st.session_state["review_queue_global"] = "All items"
+        for state_key in list(st.session_state):
+            if str(state_key).startswith(("review_search_", "review_type_")):
+                del st.session_state[state_key]
+
     with filter_a:
         selected_review_brand = st.selectbox(
-            "Brand", review_brand_options, index=0, key="selected_review_brand"
+            "Brand", review_brand_options, index=0, key="selected_review_brand", on_change=show_all_items
         )
     all_brand_records = (
         list(records)
@@ -2207,8 +2335,9 @@ elif active_workspace == "Review & Decide":
             "Menu / workbook tab",
             tab_choices,
             key=tab_key,
+            on_change=show_all_items,
             disabled=not bool(brand_tab_options),
-            help="Choose a menu independently of the queue filter. The item list below still follows the selected queue.",
+            help="Choosing a menu shows all of its items. Use Show items to narrow the list.",
         )
 
     brand_records = all_brand_records
@@ -2243,7 +2372,7 @@ elif active_workspace == "Review & Decide":
         "Other / non-target includes records outside the six review states."
     )
 
-    search_col, type_col, page_size_col, page_col = st.columns([2.5, 1, .75, .75])
+    search_col, type_col = st.columns([3, 1])
     review_search_key = f"review_search_{selected_review_brand}_{selected_review_tab}"
     with search_col:
         search = st.text_input(
@@ -2256,11 +2385,6 @@ elif active_workspace == "Review & Decide":
             "Item type", ["All item types", "Product", "Modifier"],
             key=f"review_type_{selected_review_brand}_{selected_review_tab}",
         )
-    with page_size_col:
-        page_size = st.selectbox(
-            "Rows", [15, 25, 50], index=0,
-            key=f"review_page_size_{selected_review_brand}_{selected_review_tab}",
-        )
 
     if search.strip():
         term = search.casefold()
@@ -2271,40 +2395,7 @@ elif active_workspace == "Review & Decide":
     if item_type_filter != "All item types":
         visible_records = [r for r in visible_records if r["item_type"] == item_type_filter]
 
-    total_pages = max(1, (len(visible_records) + page_size - 1) // page_size)
-    page_key = f"review_page_{selected_review_brand}_{selected_review_tab}_{review_filter}"
-    page_options = list(range(1, total_pages + 1))
-    if st.session_state.get(page_key) not in page_options:
-        st.session_state[page_key] = 1
-    with page_col:
-        current_page = st.selectbox(
-            "Page", page_options, index=0, key=page_key,
-            format_func=lambda value: f"{value}/{total_pages}",
-        )
-    first_index = (current_page - 1) * page_size
-    page_records = visible_records[first_index:first_index + page_size]
-
-    st.caption(
-        f"Showing {len(page_records):,} of {len(visible_records):,} matching items. "
-        "Choose decisions in the rows, tick the items to action, then apply."
-    )
-
-    if page_records:
-        header = st.columns([0.38, 2.8, .75, .78, 1.05, 1.65, .55])
-        for col, label in zip(header, ["", "ITEM", "PLU", "TYPE", "STATUS", "DECISION", "NOTES"]):
-            col.markdown(f"<div class='lkn-table-head'>{label}</div>", unsafe_allow_html=True)
-
-        selected_records = []
-        decision_values = {}
-        # These are previews only: selecting an action does not save a decision.
-        status_from_action = {
-            "Submit for approval": "Submit selected — pending apply",
-            "Approve tags": "Approval selected — not saved",
-            "Hold — awaiting PLU": "Hold selected — pending apply",
-            "Reject": "Rejection selected — pending apply",
-            "Return to review": "Return selected — pending apply",
-            "Confirm recipe-builder only": "Confirming recipe-builder-only scope — not saved",
-        }
+    if visible_records:
         def row_actions_for(rec):
             held = rec["review_decision"] == "Held — awaiting PLU"
             is_non_up_target = rec["sync_status"] in (
@@ -2334,101 +2425,126 @@ elif active_workspace == "Review & Decide":
                 row_actions.insert(1, "Confirm recipe-builder only")
             return row_actions
 
-        def tick_row_after_decision(decision_key, selection_key):
-            if st.session_state.get(decision_key, "No change") != "No change":
-                st.session_state[selection_key] = True
+        def can_take_decision(rec, action):
+            if action == "Approve tags":
+                return rec["review_decision"] == "Checked — awaiting approval" or is_ready_for_approval(rec)
+            return action in row_actions_for(rec)
 
-        for rec in page_records:
-            key = review_key(rec)
-            saved = st.session_state["review_decisions"].get(key, {})
-            row_actions = row_actions_for(rec)
-            row_decision_key = f"row_decision_{key}"
-            row_select_key = f"row_select_{key}"
-            note_key = f"row_note_{key}"
+        def redraw_review_table():
+            st.session_state.pop("review_table", None)
 
-            # Remove a stale action left in widget state if this item's PLU is missing.
-            if st.session_state.get(row_decision_key, "No change") not in row_actions:
-                st.session_state[row_decision_key] = "No change"
+        def tick_rows(keys, ticked):
+            for key in keys:
+                st.session_state[f"row_select_{key}"] = ticked
+            redraw_review_table()
 
-            row_cols = st.columns([0.38, 2.8, .75, .78, 1.05, 1.65, .55])
-            with row_cols[0]:
-                is_selected = st.checkbox(
-                    "Select item", key=row_select_key, label_visibility="collapsed"
-                )
-            with row_cols[1]:
-                st.markdown(f"<div class='lkn-item-name'>{html.escape(rec['item'])}</div>", unsafe_allow_html=True)
-                st.caption(rec["brand_tab"])
-            with row_cols[2]:
-                st.markdown(f"<div class='lkn-cell'>{html.escape(rec['plu'] or '—')}</div>", unsafe_allow_html=True)
-            with row_cols[3]:
-                st.markdown(f"<div class='lkn-cell'>{html.escape(rec['item_type'])}</div>", unsafe_allow_html=True)
-            with row_cols[4]:
-                preview_action = st.session_state.get(row_decision_key, "No change")
-                preview_status = status_from_action.get(preview_action, status_for_row(rec))
-                status_class = (
-                    "approved" if "Approved" in preview_status
-                    else "hold" if "hold" in preview_status.casefold()
-                    else "rejected" if "Reject" in preview_status
-                    else "pending" if (
-                        "awaiting" in preview_status.casefold()
-                        or "decision" in preview_status.casefold()
-                        or "pending" in preview_status.casefold()
-                        or "selected" in preview_status.casefold()
-                        or "not saved" in preview_status.casefold()
-                    )
-                    else "neutral"
-                )
-                st.markdown(
-                    f"<span class='lkn-status {status_class}'>{html.escape(preview_status)}</span>",
-                    unsafe_allow_html=True,
-                )
-            with row_cols[5]:
-                selected_action = st.selectbox(
+        def store_table_edits(editor_key, keys):
+            for position, changes in st.session_state[editor_key]["edited_rows"].items():
+                key = keys[int(position)]
+                if "Tick" in changes:
+                    st.session_state[f"row_select_{key}"] = bool(changes["Tick"])
+                if "Decision" in changes:
+                    st.session_state[f"row_decision_{key}"] = changes["Decision"] or "No change"
+                if "Note" in changes:
+                    st.session_state[f"row_note_{key}"] = changes["Note"] or ""
+
+        shown_keys = [review_key(rec) for rec in visible_records]
+        shown_statuses = [status_for_row(rec) for rec in visible_records]
+        count_col, tick_col, untick_col = st.columns([4, 1.2, 1.2], vertical_alignment="bottom")
+        count_col.caption(
+            f"Showing all {len(visible_records):,} matching items. Tick items here, or choose a decision "
+            "directly in a row; a row with a decision counts as selected."
+        )
+        tick_col.button(
+            f"Tick all ({len(visible_records):,})", key="review_tick_all",
+            on_click=tick_rows, args=(shown_keys, True), use_container_width=True,
+        )
+        untick_col.button(
+            "Untick all", key="review_untick_all",
+            on_click=tick_rows, args=(shown_keys, False), use_container_width=True,
+        )
+
+        # The table keeps its own unsaved edits, so it is rebuilt only when its rows
+        # change or a button changes the ticks and decisions.
+        table = st.session_state.get("review_table")
+        if table is None or table["keys"] != shown_keys or table["statuses"] != shown_statuses:
+            st.session_state["review_table_version"] = st.session_state.get("review_table_version", 0) + 1
+            table = st.session_state["review_table"] = {
+                "keys": shown_keys,
+                "statuses": shown_statuses,
+                "editor_key": f"review_table_{st.session_state['review_table_version']}",
+                "rows": [{
+                    "Tick": bool(st.session_state.get(f"row_select_{key}", False)),
+                    "Item": rec["item"],
+                    "Menu tab": rec["brand_tab"],
+                    "PLU": rec["plu"] or "—",
+                    "Type": rec["item_type"],
+                    "Status": status,
+                    "Allergens": ", ".join(rec.get("allergens_present", [])) or "None identified",
+                    "Decision": st.session_state.get(f"row_decision_{key}", "No change"),
+                    "Note": st.session_state.get(
+                        f"row_note_{key}", st.session_state["review_decisions"].get(key, {}).get("notes", "")
+                    ),
+                } for key, rec, status in zip(shown_keys, visible_records, shown_statuses)],
+            }
+        st.data_editor(
+            table["rows"],
+            key=table["editor_key"],
+            on_change=store_table_edits,
+            args=(table["editor_key"], shown_keys),
+            hide_index=True,
+            num_rows="fixed",
+            use_container_width=True,
+            height=min(40 + 35 * len(visible_records), 640),
+            disabled=["Item", "Menu tab", "PLU", "Type", "Status", "Allergens"],
+            column_config={
+                "Tick": st.column_config.CheckboxColumn("Tick", width="small"),
+                "Item": st.column_config.TextColumn("Item", width="large"),
+                "Decision": st.column_config.SelectboxColumn(
                     "Decision",
-                    row_actions,
-                    index=0,
-                    key=row_decision_key,
-                    label_visibility="collapsed",
-                    on_change=tick_row_after_decision,
-                    args=(row_decision_key, row_select_key),
-                )
-            with row_cols[6]:
-                with st.popover("Notes", use_container_width=True):
-                    st.session_state.setdefault(note_key, saved.get("notes", ""))
-                    st.text_area(
-                        "Reviewer note",
-                        key=note_key,
-                        placeholder="Add note or evidence…",
-                        height=90,
-                    )
+                    options=[
+                        "No change", "Submit for approval", "Approve tags", "Hold — awaiting PLU",
+                        "Reject", "Keep on hold", "Return to review", "Confirm recipe-builder only",
+                    ],
+                    required=True,
+                    width="medium",
+                ),
+                "Note": st.column_config.TextColumn("Note", width="medium"),
+            },
+        )
 
-            decision_values[key] = selected_action
-            if is_selected:
-                selected_records.append((rec, selected_action))
-
-            if rec is not page_records[-1]:
-                st.markdown("<div class='lkn-row-divider'></div>", unsafe_allow_html=True)
-
-        # Items ticked on another page, brand or search stay part of the selection.
-        page_keys = {review_key(rec) for rec in page_records}
+        # Items selected under another brand, filter or search stay part of the selection.
+        selected_records = []
+        unavailable = []
         for rec in records:
             key = review_key(rec)
-            if key in page_keys or not st.session_state.get(f"row_select_{key}"):
-                continue
             action = st.session_state.get(f"row_decision_{key}", "No change")
-            selected_records.append((rec, action if action in row_actions_for(rec) else "No change"))
+            if action == "No change" and not st.session_state.get(f"row_select_{key}"):
+                continue
+            if action != "No change" and not can_take_decision(rec, action):
+                unavailable.append(f"{rec['item']} ({status_for_row(rec)}): {action}")
+                action = "No change"
+            selected_records.append((rec, action))
+        if unavailable:
+            st.warning(
+                "These decisions are not possible for the item's current status and will be ignored: "
+                + "; ".join(unavailable[:5])
+                + (f"; and {len(unavailable) - 5} more." if len(unavailable) > 5 else ".")
+            )
 
         def set_selected_decisions(chosen):
+            wanted = st.session_state["bulk_decision"]
             for rec, _action in chosen:
-                wanted = st.session_state["bulk_decision"]
-                if wanted in row_actions_for(rec):
+                if can_take_decision(rec, wanted):
                     st.session_state[f"row_decision_{review_key(rec)}"] = wanted
             st.session_state["bulk_decision"] = "Choose…"
+            redraw_review_table()
 
         def clear_selected_rows(chosen):
             for rec, _action in chosen:
                 st.session_state[f"row_select_{review_key(rec)}"] = False
                 st.session_state[f"row_decision_{review_key(rec)}"] = "No change"
+            redraw_review_table()
 
         bulk_note = ""
         if len(selected_records) > 1:
@@ -2490,7 +2606,8 @@ elif active_workspace == "Review & Decide":
                 )
                 undecided = sum(action == "No change" for _rec, action in selected_records)
                 if undecided:
-                    st.info(f"{undecided} selected item(s) have no decision yet and will be left unchanged.")
+                    st.info(f"{undecided} selected item(s) have no decision and will be left unchanged. "
+                        "Items that are already approved, on hold or blocked cannot be approved here.")
                 for rec, action in selected_records:
                     if not rec["platform_scope_review_required"]:
                         continue
@@ -2584,7 +2701,7 @@ elif active_workspace == "Review & Decide":
             st.markdown(f"**{len(selected_records)} item(s) selected**")
             apply_clicked = st.button(
                 "Apply decisions",
-                key=f"apply_batch_{selected_review_brand}_{selected_review_tab}_{review_filter}_{current_page}",
+                key="apply_selected_decisions",
                 disabled=(
                     not approval_storage_ready
                     or not selected_records
@@ -2774,7 +2891,10 @@ elif active_workspace == "Review & Decide":
                         st.session_state["applied_rows"] = [key for key, _, _ in updates]
                     if errors:
                         st.session_state["review_warnings"] = (
-                            st.session_state.get("review_warnings", []) + errors
+                            st.session_state.get("review_warnings", []) + [
+                                "  \n".join(errors[:10])
+                                + (f"  \n…and {len(errors) - 10} more." if len(errors) > 10 else "")
+                            ]
                         )
                     if persistence_result.get("warnings"):
                         st.session_state["review_warnings"] = (
@@ -2795,8 +2915,7 @@ elif active_workspace == "Review & Decide":
                         st.session_state["active_nav_item"] = "Publish Items"
                     st.rerun()
             elif errors:
-                for err in errors:
-                    st.warning(err)
+                st.warning("  \n".join(errors[:10]) + (f"  \n…and {len(errors) - 10} more." if len(errors) > 10 else ""))
             else:
                 st.info("Choose a decision for at least one selected row.")
 
@@ -3645,8 +3764,8 @@ elif active_workspace == "Exports & audit":
 st.markdown("---")
 st.caption(
     f"Workbook information: {source_notice} "
-    "Central Approved Data and Rules are reference tabs. The LKN master source is never modified."
+    "Central Approved Data and Rules are reference tabs. The app never changes allergen data in the LKN master sheet."
 )
 st.caption(
-    "LKN Allergen Control Centre · Source data read-only · Reviewer decisions and publish outcomes audited."
+    "LKN Allergen Control Centre · Allergen data read-only · Reviewer decisions and publish outcomes audited."
 )

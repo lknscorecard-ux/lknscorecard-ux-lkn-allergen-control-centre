@@ -9,6 +9,8 @@ import hashlib
 import json
 from typing import Any
 
+from master_sheet_notes import without_publish_notes
+
 
 SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 
@@ -76,7 +78,7 @@ class GoogleSheetsWorkbook:
     def fingerprint(self) -> str:
         """Hash all displayed source-sheet values to scope approvals to a source version."""
         snapshot = {
-            name: self.read_sheet(name)
+            name: without_publish_notes(self.read_sheet(name))
             for name in sorted(self._worksheets)
         }
         encoded = json.dumps(

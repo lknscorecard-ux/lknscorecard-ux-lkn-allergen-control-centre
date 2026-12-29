@@ -2311,34 +2311,43 @@ class _UrbanPiperBrowserSession:
         raise UrbanPiperConnectionError("Atlas kept changing the item's tags while they were being read.")
 
     def _find_tag_chip(self, tag: str):
+        """Find a chip by tag; one added in this form still shows its platform name."""
         labels = self.page.locator(".react-select__multi-value__label")
-        for index in range(labels.count()):
-            label = labels.nth(index)
-            if label.inner_text().strip() == tag:
-                return label
+        for index, text in enumerate(labels.all_text_contents()):
+            if text.strip() == tag or _strip_platform_suffix(text.strip()) == tag:
+                return labels.nth(index)
         return None
 
-    def _remove_selected_tag(self, tag: str) -> None:
+    def _tag_remove_control(self, tag: str) -> Any:
         label = self._find_tag_chip(tag)
         if label is None:
             raise UrbanPiperConnectionError(
                 f"Could not find the selected Atlas tag chip '{tag}' to remove."
             )
-        chip = label.locator("xpath=..")
-        remove_control = chip.locator(".react-select__multi-value__remove")
-        if remove_control.count() != 1:
+        control = label.locator("xpath=..").locator(".react-select__multi-value__remove")
+        if control.count() != 1:
             raise UrbanPiperConnectionError(
                 f"Could not uniquely identify the remove control for Atlas tag '{tag}'. "
                 "No Save action was taken."
             )
+        return control
+
+    def _remove_selected_tag(self, tag: str) -> None:
         # A click can be spent on closing an open tag menu, so confirm the chip has gone.
         for _ in range(2):
-            remove_control.click(timeout=self.timeout_ms)
+            # Found again each time: positions shift as soon as a chip is removed.
+            self._tag_remove_control(tag).click(timeout=self.timeout_ms)
             for _ in range(20):
                 self.page.wait_for_timeout(100)
                 if self._find_tag_chip(tag) is None:
                     return
         raise UrbanPiperConnectionError(f"Atlas did not remove the tag '{tag}' when asked.")
+
+    @staticmethod
+    def _clear_tag_input(tag_input: Any) -> None:
+        """Clear typed text only. Clearing an empty box presses Delete, which removes the last tag."""
+        if tag_input.input_value():
+            tag_input.fill("")
 
     def _tag_option(self, tag: str, option_label: str) -> Any:
         """Type a tag and wait for its exact option instead of a fixed pause."""
@@ -2370,12 +2379,12 @@ class _UrbanPiperBrowserSession:
             option_count = option.count()
             if option_count != 1:
                 visible = self.page.locator("[role='option']:visible").all_text_contents()
-                tag_input.fill("")
+                self._clear_tag_input(tag_input)
                 raise UrbanPiperConnectionError(
                     f"Expected one exact option '{option_label}', found {option_count}. "
                     f"Visible options: {visible[:12]}"
                 )
-        tag_input.fill("")
+        self._clear_tag_input(tag_input)
 
         for tag in diff["remove"]:
             if self._find_tag_chip(tag) is None:
@@ -2609,6 +2618,13 @@ class _UrbanPiperBrowserSession:
                     "The Atlas form did not reach the complete approved tag set after staging. "
                     f"Still missing: {[tag for tag, _platform, _option in staged_diff['add']] or 'none'}. "
                     f"Still to remove: {staged_diff['remove'] or 'none'}."
+                )
+
+            staged_tags = {_strip_platform_suffix(tag) for tag in staged_labels}
+            lost = [tag for tag in initial_diff["preserve"] if _strip_platform_suffix(tag) not in staged_tags]
+            if lost:
+                raise UrbanPiperConnectionError(
+                    f"The Atlas form lost tags that must stay: {lost}."
                 )
 
             save_result = {"save_clicked": False, "save_control": ""}
