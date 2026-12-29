@@ -3,11 +3,11 @@ from __future__ import annotations
 import base64
 import csv
 import hashlib
-import html
 import io
 import json
 import os
 import threading
+import time
 import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -27,11 +27,13 @@ from app_utils import (
     primary_login_button,
     urbanpiper_actions_enabled,
 )
-from batch_publish import MAX_ITEMS_PER_RUN, completion_label, keep_existing_warnings, keys_to_select, live_identity, run_batch
+from batch_publish import MAX_ITEMS_PER_RUN, completion_label, keep_existing_warnings, live_identity, run_batch
+from bulk_publish import BulkPublish
 from menu_batch import MenuBatchError, plan_menu_run
 from google_sheets_source import GoogleSheetsSourceError, GoogleSheetsWorkbook
 from master_sheet_notes import connect_master_sheet, publish_note, write_publish_notes
 from urbanpiper_connector import (
+    AtlasMatchError,
     UrbanPiperBrowserConnector,
     prepare_chromium,
     UrbanPiperConnectionError,
@@ -67,6 +69,17 @@ def current_page_open_check():
 
 
 @st.cache_resource
+def bulk_state() -> dict:
+    """Share the background run, its saved results and unmatched items between pages."""
+    return {"run": None, "saved": [], "noted": {}, "mismatches": {}, "lock": threading.Lock()}
+
+
+def bulk_run_active() -> bool:
+    run = bulk_state()["run"]
+    return run is not None and run.active
+
+
+@st.cache_resource
 def _shared_browser_slot(profile_dir: str, hosted: bool) -> dict:
     if hosted:
         prepare_chromium()
@@ -85,7 +98,7 @@ def get_shared_urbanpiper_browser(
     slot = _shared_browser_slot(profile_dir, hosted)
     with slot["lock"]:
         browser = slot["browser"]
-        if type(browser) is not UrbanPiperBrowserConnector:
+        if type(browser) is not UrbanPiperBrowserConnector and not (browser and bulk_run_active()):
             if browser is not None:
                 try:
                     browser.close()
@@ -766,28 +779,24 @@ def cached_master_sheet(spreadsheet_id: str, service_account_json: str):
     return connect_master_sheet(spreadsheet_id, json.loads(service_account_json))
 
 
-def save_master_sheet_notes(items: list[tuple[str, dict, dict]]) -> str:
+def note_results(items: list[tuple[str, dict, dict]], open_sheet, email: str, noted: dict) -> str:
     """Note verified results in the master sheet; return a message when something needs attention."""
     entries = [
         {"key": key, "record": rec, "note": note}
         for key, rec, payload in items
         if (note := publish_note(payload))
     ]
-    if not entries or source_label != MASTER_SOURCE_LABEL:
+    if not entries:
         return ""
     try:
-        outcome = write_publish_notes(
-            cached_master_sheet(master_spreadsheet_id, source_service_account_json), entries
-        )
+        outcome = write_publish_notes(open_sheet(), entries)
     except Exception as exc:
-        email = json.loads(source_service_account_json or "{}").get("client_email", "the app's service account")
         return (
             "The master sheet could not be updated. Publishing itself is not affected. Share the LKN Master "
             f"Allergen Control Sheet with {email} as Editor, then use Update master sheet. ({type(exc).__name__})"
         )
     notes = {entry["key"]: entry["note"] for entry in entries}
-    done = st.session_state.setdefault("master_sheet_notes", {})
-    done.update({key: notes[key] for key in outcome["written"] + outcome["skipped"]})
+    noted.update({key: notes[key] for key in outcome["written"] + outcome["skipped"]})
     if outcome["skipped"]:
         names = [entry["record"]["item"] for entry in entries if entry["key"] in outcome["skipped"]]
         return (
@@ -795,6 +804,21 @@ def save_master_sheet_notes(items: list[tuple[str, dict, dict]]) -> str:
             "holds other text: " + ", ".join(names[:5]) + ("…" if len(names) > 5 else "") + "."
         )
     return ""
+
+
+def service_account_email() -> str:
+    return json.loads(source_service_account_json or "{}").get("client_email", "the app's service account")
+
+
+def save_master_sheet_notes(items: list[tuple[str, dict, dict]]) -> str:
+    if source_label != MASTER_SOURCE_LABEL:
+        return ""
+    return note_results(
+        items,
+        lambda: cached_master_sheet(master_spreadsheet_id, source_service_account_json),
+        service_account_email(),
+        bulk_state()["noted"],
+    )
 
 
 def refresh_google_sheets_decisions():
@@ -1257,10 +1281,20 @@ saved_decision_count = 0
 if approval_store is not None:
     try:
         loaded_fingerprint = st.session_state.get("google_sheets_loaded_fingerprint")
+        saved_by_runs = bulk_state()["saved"]
+        saved_count = len(saved_by_runs)
         if loaded_fingerprint != workbook_fingerprint:
             loaded_decisions = approval_store.load_decisions(workbook_fingerprint)
             st.session_state["review_decisions"] = loaded_decisions
             st.session_state["google_sheets_loaded_fingerprint"] = workbook_fingerprint
+        else:
+            # Pick up what a background run saved since this page last looked.
+            for key, payload in saved_by_runs[st.session_state.get("bulk_saved_seen", 0):saved_count]:
+                if key.startswith(f"{workbook_fingerprint}|"):
+                    st.session_state["review_decisions"][key] = payload
+                    if payload.get("urbanpiper_update_status") == "Verified":
+                        st.session_state.setdefault("publish_requeued", set()).discard(key)
+        st.session_state["bulk_saved_seen"] = saved_count
         saved_decision_count = len(st.session_state.get("review_decisions", {}))
         approval_storage_ready = True
     except Exception:
@@ -1454,8 +1488,364 @@ def show_publish_banner() -> None:
         st.rerun()
 
 
+def start_bulk_run(browser, operator_id, chosen, platforms) -> bool:
+    """Start a background run that no longer depends on this page."""
+    shared = bulk_state()
+    fingerprint, label = workbook_fingerprint, source_label
+    master_id, account_json, email = master_spreadsheet_id, source_service_account_json, service_account_email()
+    account = json.loads(account_json or "{}")
+    register_config = dict(st.secrets["google_sheets"])
+    register_id = str(register_config.get("register_spreadsheet_id") or register_config.get("spreadsheet_id") or "").strip()
+    # The run has its own Sheets connections, because pages may use theirs at the same time.
+    register = GoogleSheetsApprovalStore.connect(register_id, account)
+    from_master = label == MASTER_SOURCE_LABEL
+    sheet = {}
+
+    def open_sheet():
+        if "book" not in sheet:
+            sheet["book"] = connect_master_sheet(master_id, account)
+        return sheet["book"]
+
+    def persist(job, payload) -> bool:
+        for attempt in range(2):
+            try:
+                saved = register.save_decisions([{
+                    "key": job["key"],
+                    "payload": payload,
+                    "record": job["record"],
+                    "source_label": label,
+                    "workbook_fingerprint": fingerprint,
+                    "prior_decision": "Approved for mapping",
+                }])
+                if saved.get("audit_logged"):
+                    shared["saved"].append((job["key"], payload))
+                    shared["mismatches"].pop(job["key"], None)
+                    return True
+            except Exception:
+                pass
+            if attempt == 0:
+                time.sleep(30)
+        return False
+
+    def source_unchanged() -> bool:
+        if not from_master:
+            return True
+        reader = GoogleSheetsWorkbook.connect(master_id, account)
+        try:
+            return reader.fingerprint == fingerprint
+        finally:
+            reader.close()
+
+    jobs = [{
+        "key": review_key(rec),
+        "record": dict(rec),
+        "base": dict(st.session_state["review_decisions"].get(review_key(rec), {})),
+        "platforms": list(platforms),
+        "required": {platform: list(rec.get("required_tags", {}).get(platform, [])) for platform in platforms},
+    } for rec in chosen]
+    with shared["lock"]:
+        if bulk_run_active():
+            return False
+        run = BulkPublish(
+            browser, jobs, operator_id, current_page_open_check(), persist,
+            load_decisions=lambda: register.load_decisions(fingerprint),
+            source_unchanged=source_unchanged,
+            write_notes=(
+                (lambda items: note_results(items, open_sheet, email, shared["noted"])) if from_master
+                else (lambda items: "")
+            ),
+        )
+        if not run.start():
+            return False
+        shared["run"] = run
+    return True
+
+
+def collect_mismatches(run) -> None:
+    """Remember, once per result, which items have no Atlas entry with the approved PLU and name."""
+    known = bulk_state()["mismatches"]
+    results = run.snapshot()["results"]
+    seen, run.results_collected = run.results_collected, len(results)
+    for result in results[seen:]:
+        if "same_plu_names" in result:
+            known[result["key"]] = {"names": result["same_plu_names"], "plu": result["plu"]}
+
+
+def show_background_start(browser, operator_id, chosen, platforms, ready) -> None:
+    """Confirm and start a run of more items than one person can review on screen."""
+    count = len(chosen)
+    st.info(
+        f"**{count:,} items are too many to review one by one, so they are published in the background.**\n\n"
+        "- Missing allergen warnings are **added**. No warning is ever removed; extra ones are listed for you to check.\n"
+        "- Each item is saved, reloaded and verified before the next one starts.\n"
+        "- Items that do not match Atlas are skipped and stay in the queue.\n"
+        "- The run pauses if a save cannot be confirmed, or if the master sheet changes.\n"
+        f"- Expected time: roughly {duration_label(count * 10)} to {duration_label(count * 30)}."
+    )
+    if not platforms:
+        st.caption("Choose at least one aggregator to continue.")
+        return
+    token = hashlib.sha256(
+        "|".join([*platforms, *(review_key(rec) for rec in chosen)]).encode("utf-8")
+    ).hexdigest()[:16]
+    confirmed = st.checkbox(
+        f"Add the missing approved warnings to these {count:,} items on {', '.join(platforms)}, "
+        "without showing me each change first.",
+        key=f"bulk_confirm_{token}",
+    )
+    if st.button(
+        f"Publish {count:,} items in the background (LIVE)", key="bulk_start", type="primary",
+        use_container_width=True, disabled=not (ready and confirmed),
+    ):
+        try:
+            started = start_bulk_run(browser, operator_id, chosen, platforms)
+        except Exception as exc:
+            st.error(f"The background run could not start: {str(exc)[:300]}")
+            return
+        if not started:
+            st.error("The background run could not start because someone else holds the UrbanPiper browser.")
+            return
+        for rec in chosen:
+            stable_key = hashlib.sha256(review_key(rec).encode("utf-8")).hexdigest()[:16]
+            st.session_state[f"publish_queue_select_{stable_key}"] = False
+        for key in ("publish_table", "batch_review", "publish_banner", "master_sheet_message"):
+            st.session_state.pop(key, None)
+        st.rerun()
+
+
+def save_atlas_matches(confirmed, reviewer) -> bool:
+    """Record that a person confirmed which Atlas entry each approved item is."""
+    known = bulk_state()["mismatches"]
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    entries = []
+    for rec in confirmed:
+        key, match = review_key(rec), known[review_key(rec)]
+        base = dict(st.session_state["review_decisions"].get(key, {}))
+        note = (
+            f"Atlas match confirmed by {reviewer}: '{match['names'][0]}' ({match['plu']}) is the same product as "
+            f"'{rec['item']}' ({rec['plu']})."
+        )
+        entries.append({
+            "key": key,
+            "payload": {
+                **base,
+                "approved_target_name": match["names"][0],
+                "approved_target_plu": match["plu"],
+                "human_identity_verified": True,
+                "identity_confirmed_by": reviewer,
+                "identity_confirmed_at": now,
+                "approval_mode": "Atlas name or PLU matched by reviewer",
+                "notes": " ".join(part for part in (base.get("notes"), note) if part),
+            },
+            "record": rec,
+            "source_label": source_label,
+            "workbook_fingerprint": workbook_fingerprint,
+            "prior_decision": "Approved for mapping",
+        })
+    if not approval_store.save_decisions(entries).get("audit_logged"):
+        return False
+    for entry in entries:
+        st.session_state["review_decisions"][entry["key"]] = entry["payload"]
+        known.pop(entry["key"], None)
+    return True
+
+
+def show_atlas_matching(to_match, browser, can_search) -> None:
+    """Let a person confirm items whose name or PLU differs between the sheet and Atlas."""
+    known = bulk_state()["mismatches"]
+    st.markdown(f"##### Match with Atlas · {len(to_match)}")
+    st.caption(
+        "These items stay in the queue, but are not published until a person confirms which Atlas entry is the same product."
+    )
+    by_name = {}
+    for rec in all_records:
+        for name in {rec["item"], rec.get("middleware_name") or rec["item"]}:
+            by_name.setdefault((rec["item_type"], " ".join(str(name).split()).casefold()), set()).add(rec["plu"])
+
+    ready, repeated, missing = [], [], []
+    for rec in to_match:
+        names = known[review_key(rec)]["names"]
+        (ready if len(names) == 1 else repeated if names else missing).append(rec)
+
+    if ready:
+        rows = []
+        for rec in ready:
+            match = known[review_key(rec)]
+            others = by_name.get(
+                (rec["item_type"], " ".join(match["names"][0].split()).casefold()), set()
+            ) - {rec["plu"], match["plu"]}
+            rows.append({
+                "Same product": False,
+                "Name in master sheet": rec["item"],
+                "Name in Atlas": match["names"][0],
+                "PLU in sheet": rec["plu"],
+                "PLU in Atlas": match["plu"],
+                "Menu tab": rec["brand_tab"],
+                "Allergens to publish": ", ".join(rec.get("allergens_present", [])) or "None identified",
+                "Warning": f"Another sheet item has this name: {', '.join(sorted(filter(None, others)))}" if others else "",
+            })
+        version = hashlib.sha256(
+            json.dumps([[r["Name in master sheet"], r["Name in Atlas"], r["PLU in Atlas"]] for r in rows]).encode()
+        ).hexdigest()[:12]
+        edited = st.data_editor(
+            rows, key=f"atlas_match_{version}", hide_index=True, num_rows="fixed", use_container_width=True,
+            height=min(40 + 35 * len(rows), 390),
+            disabled=[column for column in rows[0] if column != "Same product"],
+            column_config={"Same product": st.column_config.CheckboxColumn("Same product", width="medium")},
+        )
+        confirmed = [rec for rec, row in zip(ready, edited) if row["Same product"]]
+        who_col, save_col = st.columns([2, 2], vertical_alignment="bottom")
+        reviewer = who_col.text_input("Your name", key="atlas_match_reviewer").strip()
+        if save_col.button(
+            f"Confirm {len(confirmed)} as the same product", key="atlas_match_save", type="primary",
+            use_container_width=True, disabled=not (confirmed and reviewer and approval_store is not None),
+        ):
+            try:
+                saved = save_atlas_matches(confirmed, reviewer)
+            except Exception:
+                saved = False
+            if saved:
+                st.session_state.pop("publish_table", None)
+                st.session_state.pop("batch_review", None)
+                st.toast(f"{len(confirmed)} item(s) matched. They are ready to publish in the queue.", icon="✅")
+                st.rerun()
+            st.error("The match could not be saved in the register. Nothing was changed. Try again in a minute.")
+
+    if repeated:
+        st.warning(
+            "Atlas has more than one entry with the same PLU. Correct this in Atlas first: "
+            + "; ".join(f"{known[review_key(r)]['plu']}: {', '.join(known[review_key(r)]['names'])}" for r in repeated[:10])
+        )
+    if missing:
+        with st.expander(f"PLU not found in Atlas · {len(missing)}", expanded=len(missing) <= 3):
+            st.caption("Copy the item's POS ID from Atlas. The app looks it up, then you confirm the product above.")
+            labels = {review_key(rec): f"{rec['item']} · {rec['plu']} · {rec['brand_tab']}" for rec in missing}
+            item_col, plu_col, find_col = st.columns([2.4, 1.3, 1], vertical_alignment="bottom")
+            chosen = item_col.selectbox("Item", list(labels), format_func=labels.get, key="atlas_missing_item")
+            new_plu = plu_col.text_input("POS ID in Atlas", key="atlas_missing_plu").strip()
+            if find_col.button(
+                "Find in Atlas", key="atlas_missing_find", use_container_width=True, disabled=not (new_plu and can_search)
+            ):
+                rec = next(r for r in missing if review_key(r) == chosen)
+                owner = next((r for r in all_records if str(r["plu"]).casefold() == new_plu.casefold()), None)
+                if owner is not None:
+                    st.error(f"{new_plu} belongs to {owner['item']} ({owner['brand_tab']}) in the master sheet, so it cannot be used here.")
+                else:
+                    names = []
+                    try:
+                        with st.spinner("Looking it up in Atlas…"):
+                            browser.search_and_open_item(new_plu, live_identity(rec)[1], rec["item_type"])
+                        names = [live_identity(rec)[1]]
+                    except AtlasMatchError as exc:
+                        names = exc.same_plu_names
+                    except Exception as exc:
+                        st.error(str(exc)[:300])
+                    if names:
+                        known[chosen] = {"names": names, "plu": new_plu}
+                        st.rerun()
+                    else:
+                        st.warning(f"Atlas has no {rec['item_type'].lower()} with POS ID {new_plu}.")
+            if not can_search:
+                st.caption("Connect UrbanPiper above to look items up.")
+
+
+def duration_label(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02d} min"
+
+
+@st.fragment(run_every=3)
+def show_bulk_progress(run) -> None:
+    state = run.snapshot()
+    if not state["active"]:
+        st.rerun()
+    results = state["results"]
+    published = sum(r["outcome"] == "published" for r in results)
+    correct = sum(r["outcome"] == "already_correct" for r in results)
+    left = f" · about {duration_label(state['seconds_left'])} left" if state["seconds_left"] else ""
+    st.markdown(f"##### Publishing in the background · {state['done']} of {state['total']}")
+    st.progress(
+        state["done"] / state["total"],
+        text=(f"Now: {state['current']}{left}" if state["current"] else f"Starting…{left}"),
+    )
+    st.markdown(
+        f"**{published}** updated · **{correct}** already correct · "
+        f"**{len(results) - published - correct}** not published"
+    )
+    if st.button(
+        "Pausing after this item…" if state["pausing"] else "Pause", key="bulk_pause", disabled=state["pausing"]
+    ):
+        run.pause()
+        st.rerun(scope="fragment")
+    st.caption(
+        "You can close this tab or use other pages; the run continues on the app's server. "
+        "Do not reboot the app, and on your own computer keep it awake. "
+        f"Started {state['started_at'].astimezone(ZoneInfo('Europe/London')).strftime('%d %b, %H:%M')} UK time. "
+        "Only one person can use the UrbanPiper browser at a time."
+    )
+
+
+def show_bulk_summary(run) -> None:
+    """Show how the last background run ended until someone dismisses it."""
+    state = run.snapshot()
+    results = state["results"]
+    done = [r for r in results if r["outcome"] in ("published", "already_correct")]
+    check = [r for r in results if r["outcome"] == "check"]
+    skipped = [r for r in results if r["outcome"] == "not_changed"]
+    kept = [r for r in done if r.get("held")]
+    updated = sum(r["outcome"] == "published" for r in done)
+    headline = (
+        f"**Background run: {len(done)} of {state['total']} completed** · {updated} updated, "
+        f"{len(done) - updated} already correct, {len(skipped) + len(check)} not published"
+        + (f", {len(state['remaining_keys'])} not started" if state["remaining_keys"] else "")
+    )
+    (st.success if len(done) == state["total"] else st.warning)(headline)
+    if state["stopped_because"]:
+        st.info(state["stopped_because"])
+    if check:
+        st.error("**Check these in Atlas now:** " + ", ".join(f"{r['item']} ({r['plu']})" for r in check), icon="🚨")
+    if state["note_message"]:
+        st.warning(state["note_message"])
+    if skipped:
+        with st.expander(f"Not published · {len(skipped)} (their live tags were not changed)"):
+            st.dataframe(
+                [{"Item": r["item"], "PLU": r["plu"], "Reason": r["detail"]} for r in skipped],
+                hide_index=True, use_container_width=True,
+            )
+    if kept:
+        with st.expander(f"Extra warnings kept · {len(kept)} (check by hand)"):
+            st.caption(
+                "Atlas shows these allergens but the master sheet does not. Nothing was removed. To remove one, "
+                "check the recipe, then put the item back in the queue from Show completed items."
+            )
+            st.dataframe(
+                [{"Item": r["item"], "PLU": r["plu"], "Extra warnings": ", ".join(r["held"])} for r in kept],
+                hide_index=True, use_container_width=True,
+            )
+    dismiss_col, resume_col, _space = st.columns([1, 2, 3])
+    if dismiss_col.button("Dismiss", key="bulk_dismiss", use_container_width=True):
+        bulk_state()["run"] = None
+        st.rerun()
+    if state["remaining_keys"] and resume_col.button(
+        f"Select the {len(state['remaining_keys'])} not started", key="bulk_select_rest", use_container_width=True,
+        help="Ticks them in the queue. Choose the aggregators and publish again to continue.",
+    ):
+        for key in state["remaining_keys"]:
+            stable_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+            st.session_state[f"publish_queue_select_{stable_key}"] = True
+        st.session_state.pop("publish_table", None)
+        st.rerun()
+
+
 if active_workspace == "Publish":
     st.markdown("#### Publish approved items")
+    bulk_run = bulk_state()["run"]
+    if bulk_run is not None:
+        collect_mismatches(bulk_run)
+        if bulk_run.active:
+            show_bulk_progress(bulk_run)
+            st.stop()
+        show_bulk_summary(bulk_run)
     show_publish_banner()
     if st.session_state.get("master_sheet_message"):
         st.warning(st.session_state["master_sheet_message"])
@@ -1697,15 +2087,38 @@ if active_workspace == "Publish":
     st.markdown("##### Approved publish queue")
     st.caption(
         "Only items with saved final approval, validated allergen data and an exact direct PLU are listed. "
-        f"Tick one or more items, up to {MAX_ITEMS_PER_RUN}, to prepare their live update."
+        f"Tick up to {MAX_ITEMS_PER_RUN} items to review every change first; tick more to publish them in the background."
     )
 
-    type_counts = {
-        kind: sum(rec["item_type"] == kind for rec in publish_candidates)
-        for kind in ("Product", "Modifier")
-    }
-    type_counts["All"] = len(publish_candidates)
-    publish_type = st.radio(
+    mismatches = bulk_state()["mismatches"]
+
+    def publish_select_key(key):
+        return f"publish_queue_select_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+
+    def queue_status(rec):
+        mismatch = mismatches.get(review_key(rec))
+        if mismatch:
+            return "Confirm match below" if mismatch["names"] else "PLU not found in Atlas"
+        status = str(rec.get("urbanpiper_update_status") or "")
+        return (
+            "Verified in Atlas" if status == "Verified"
+            else "Needs manual verification" if status.startswith("Not verified")
+            else "Incomplete — review required" if status.startswith("Incomplete")
+            else "Approved · not published"
+        )
+
+    def set_publish_ticks(keys, ticked):
+        for key in keys:
+            st.session_state[publish_select_key(key)] = ticked
+        st.session_state.pop("publish_table", None)
+
+    def store_publish_ticks(editor_key, keys):
+        for position, changes in st.session_state[editor_key]["edited_rows"].items():
+            if "Tick" in changes:
+                st.session_state[publish_select_key(keys[int(position)])] = bool(changes["Tick"])
+
+    type_col, brand_col, search_col = st.columns([1.5, 1.2, 1.8], vertical_alignment="bottom")
+    publish_type = type_col.radio(
         "Workflow",
         options=["All", "Product", "Modifier"],
         format_func=lambda kind: kind if kind == "All" else kind + "s",
@@ -1713,122 +2126,86 @@ if active_workspace == "Publish":
         key="publish_item_type",
         help="Products are updated in Atlas → Menu → Items. Modifiers are updated in Atlas → Menu → Modifiers, matched by POS ID.",
     )
-    st.caption(
-        f"In the queue: {type_counts['All']} · Products: {type_counts['Product']} · Modifiers: {type_counts['Modifier']}"
-    )
-    shown_candidates = [rec for rec in publish_candidates if publish_type in ("All", rec["item_type"])]
+    queue_brands = sorted({brand_family(rec["brand_tab"]) for rec in publish_candidates})
+    if st.session_state.get("publish_brand", "All brands") not in ["All brands", *queue_brands]:
+        st.session_state["publish_brand"] = "All brands"
+    publish_brand = brand_col.selectbox("Brand", ["All brands", *queue_brands], key="publish_brand")
+    publish_search = search_col.text_input(
+        "Search the queue", placeholder="Item name, PLU or menu…", key="publish_search"
+    ).strip().casefold()
+    shown_candidates = [
+        rec for rec in publish_candidates
+        if publish_type in ("All", rec["item_type"])
+        and publish_brand in ("All brands", brand_family(rec["brand_tab"]))
+        and publish_search in f"{rec['item']} {live_identity(rec)[0]} {rec['brand_tab']}".casefold()
+    ]
 
-    def publish_select_key(rec):
-        stable_key = hashlib.sha256(review_key(rec).encode("utf-8")).hexdigest()[:16]
-        return f"publish_queue_select_{stable_key}"
-
-    def select_for_publishing(select_keys):
-        for select_key in select_keys:
-            st.session_state[select_key] = True
-
+    selected_publish_records = []
+    if not publish_candidates:
+        st.info("Nothing here is currently eligible for publishing. Approve items in Decisions first.")
+    elif not shown_candidates:
+        st.info("No queued items match. Change the filters or clear the search.")
     if shown_candidates:
-        already_ticked = {
-            publish_select_key(rec) for rec in publish_candidates
-            if st.session_state.get(publish_select_key(rec))
-        }
-        shown_select_keys = [publish_select_key(rec) for rec in shown_candidates]
-        next_keys = keys_to_select(shown_select_keys, already_ticked)
-        all_fit = len(set(shown_select_keys) | already_ticked) <= MAX_ITEMS_PER_RUN
-        st.button(
-            f"Select all ({len(shown_candidates)})" if all_fit else f"Select up to {MAX_ITEMS_PER_RUN}",
-            key="publish_select_all",
-            on_click=select_for_publishing,
-            args=(next_keys,),
-            disabled=not next_keys,
-            help=f"Ticks every item listed below. One run can publish at most {MAX_ITEMS_PER_RUN} items.",
+        shown_keys = [review_key(rec) for rec in shown_candidates]
+        shown_statuses = [queue_status(rec) for rec in shown_candidates]
+        count_col, tick_col, untick_col = st.columns([4, 1.2, 1.2], vertical_alignment="bottom")
+        count_col.caption(f"Showing {len(shown_candidates):,} of {len(publish_candidates):,} items in the queue.")
+        tick_col.button(
+            f"Select all ({len(shown_candidates):,})", key="publish_select_all",
+            on_click=set_publish_ticks, args=(shown_keys, True), use_container_width=True,
+        )
+        untick_col.button(
+            "Clear selection", key="publish_clear_selection", on_click=set_publish_ticks,
+            args=([review_key(rec) for rec in publish_candidates], False), use_container_width=True,
+        )
+        table = st.session_state.get("publish_table")
+        if table is None or table["keys"] != shown_keys or table["statuses"] != shown_statuses:
+            st.session_state["publish_table_version"] = st.session_state.get("publish_table_version", 0) + 1
+            table = st.session_state["publish_table"] = {
+                "keys": shown_keys,
+                "statuses": shown_statuses,
+                "editor_key": f"publish_table_{st.session_state['publish_table_version']}",
+                "rows": [{
+                    "Tick": bool(st.session_state.get(publish_select_key(key))),
+                    "Item": rec["item"],
+                    "Menu tab": rec["brand_tab"],
+                    "PLU": live_identity(rec)[0],
+                    "Type": rec["item_type"],
+                    "Approved by": rec.get("reviewer") or "—",
+                    "Status": status,
+                } for key, rec, status in zip(shown_keys, shown_candidates, shown_statuses)],
+            }
+        st.data_editor(
+            table["rows"],
+            key=table["editor_key"],
+            on_change=store_publish_ticks,
+            args=(table["editor_key"], shown_keys),
+            hide_index=True,
+            num_rows="fixed",
+            use_container_width=True,
+            height=min(40 + 35 * len(shown_candidates), 500),
+            disabled=["Item", "Menu tab", "PLU", "Type", "Approved by", "Status"],
+            column_config={
+                "Tick": st.column_config.CheckboxColumn("Tick", width="small"),
+                "Item": st.column_config.TextColumn("Item", width="large"),
+            },
         )
 
-    if not shown_candidates:
-        st.info("Nothing here is currently eligible for publishing. Approve items in Decisions first.")
-    else:
-        header = st.columns([0.48, 3.1, 1.15, 0.8, 1.5, 1.45])
-        for col, label in zip(
-            header,
-            ("SELECT", "ITEM", "PLU", "TYPE", "APPROVED BY", "STATUS"),
-        ):
-            col.markdown(f"<div class='lkn-table-head'>{label}</div>", unsafe_allow_html=True)
-
-        selected_publish_records = []
-        for rec in shown_candidates:
-            stable_key = hashlib.sha256(review_key(rec).encode("utf-8")).hexdigest()[:16]
-            row = st.columns([0.48, 3.1, 1.15, 0.8, 1.5, 1.45])
-            with row[0]:
-                selected = st.checkbox(
-                    "Select",
-                    key=f"publish_queue_select_{stable_key}",
-                    label_visibility="collapsed",
-                )
-            with row[1]:
-                st.markdown(
-                    f"<div class='lkn-item-name'>{html.escape(str(rec['item']))}</div>"
-                    f"<div class='lkn-cell'>{html.escape(str(rec.get('brand') or rec['brand_tab']))}</div>",
-                    unsafe_allow_html=True,
-                )
-            row[2].markdown(
-                f"<div class='lkn-cell'>{html.escape(str(rec.get('approved_target_plu') or rec['plu']))}</div>",
-                unsafe_allow_html=True,
-            )
-            row[3].markdown(
-                f"<div class='lkn-cell'>{html.escape(str(rec['item_type']))}</div>",
-                unsafe_allow_html=True,
-            )
-            row[4].markdown(
-                f"<div class='lkn-cell'>{html.escape(str(rec.get('reviewer') or '—'))}</div>",
-                unsafe_allow_html=True,
-            )
-            status_label = (
-                "Verified in Atlas"
-                if rec.get("urbanpiper_update_status") == "Verified"
-                else "Needs manual verification"
-                if str(rec.get("urbanpiper_update_status") or "").startswith("Not verified")
-                else "Incomplete — review required"
-                if str(rec.get("urbanpiper_update_status") or "").startswith("Incomplete")
-                else "Approved · not published"
-            )
-            row[5].markdown(
-                f"<div class='lkn-cell'>{html.escape(status_label)}</div>",
-                unsafe_allow_html=True,
-            )
-            if selected:
-                selected_publish_records.append(rec)
-            st.markdown("<div class='lkn-row-divider'></div>", unsafe_allow_html=True)
-
-        shown_keys = {review_key(rec) for rec in shown_candidates}
-        for rec in publish_candidates:
-            stable_key = hashlib.sha256(review_key(rec).encode("utf-8")).hexdigest()[:16]
-            if review_key(rec) not in shown_keys and st.session_state.get(f"publish_queue_select_{stable_key}"):
-                selected_publish_records.append(rec)
-
-        def clear_publish_selection(chosen):
-            for rec in chosen:
-                stable_key = hashlib.sha256(review_key(rec).encode("utf-8")).hexdigest()[:16]
-                st.session_state[f"publish_queue_select_{stable_key}"] = False
-
-        if selected_publish_records:
-            count_col, clear_col = st.columns([4, 1])
-            count_col.markdown(
-                f"**{len(selected_publish_records)} selected:** "
-                + ", ".join(rec["item"] for rec in selected_publish_records)
-            )
-            clear_col.button(
-                "Clear selection",
-                key="publish_clear_selection",
-                on_click=clear_publish_selection,
-                args=(selected_publish_records,),
-                use_container_width=True,
-            )
+    if publish_candidates:
+        # Items ticked under another filter stay part of the selection.
+        selected_publish_records = [
+            rec for rec in publish_candidates if st.session_state.get(publish_select_key(review_key(rec)))
+        ]
+        to_match = [rec for rec in publish_candidates if review_key(rec) in mismatches]
+        if to_match:
+            show_atlas_matching(to_match, hosted_browser, bool(browser_status and browser_status.get("items_page_ready")))
 
         if selected_publish_records:
             st.markdown("---")
             st.markdown(f"##### Publish {len(selected_publish_records)} item(s)")
-            too_many = len(selected_publish_records) > MAX_ITEMS_PER_RUN
-            if too_many:
-                st.warning(f"Select at most {MAX_ITEMS_PER_RUN} items per run.")
+            in_background = len(selected_publish_records) > MAX_ITEMS_PER_RUN
+            names = [rec["item"] for rec in selected_publish_records]
+            st.caption(", ".join(names[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else ""))
             batch_ready = bool(
                 hosted_browser.connected
                 and operator_is_owner
@@ -1844,11 +2221,16 @@ if active_workspace == "Publish":
                 key="batch_publish_platforms",
             )
             batch_keys = [review_key(rec) for rec in selected_publish_records]
-            if st.button(
+            if in_background:
+                show_background_start(
+                    hosted_browser, operator_id, selected_publish_records, batch_platforms,
+                    ready=batch_ready and approval_storage_ready and approval_store is not None,
+                )
+            elif st.button(
                 "1 · Check selected items in Atlas (no changes)",
                 key="batch_check",
                 use_container_width=True,
-                disabled=not batch_ready or too_many,
+                disabled=not batch_ready,
             ):
                 reviewed = {}
                 progress = st.progress(0.0)
@@ -1857,8 +2239,13 @@ if active_workspace == "Publish":
                     try:
                         current = hosted_browser.search_and_open_item(*live_identity(rec), rec["item_type"])
                         reviewed[review_key(rec)] = {"tags": list(current["selected_tags"]), "error": ""}
+                        mismatches.pop(review_key(rec), None)
                     except Exception as exc:
                         reviewed[review_key(rec)] = {"tags": [], "error": str(exc)}
+                        if isinstance(exc, AtlasMatchError):
+                            mismatches[review_key(rec)] = {
+                                "names": exc.same_plu_names, "plu": live_identity(rec)[0],
+                            }
                 st.session_state["batch_review"] = reviewed
                 st.session_state["batch_review_id"] = uuid.uuid4().hex
                 st.session_state.pop("hosted_publish_inspected_key", None)
@@ -1866,7 +2253,9 @@ if active_workspace == "Publish":
                 st.rerun()
 
             batch_review = st.session_state.get("batch_review") or {}
-            if not all(key in batch_review for key in batch_keys):
+            if in_background:
+                pass
+            elif not all(key in batch_review for key in batch_keys):
                 st.caption("Step 1 reads the live tags of every selected item, so you can review all changes first.")
             elif not batch_platforms:
                 st.info("Choose at least one aggregator to see the changes.")
@@ -1905,7 +2294,10 @@ if active_workspace == "Publish":
                 if comparison:
                     st.dataframe(comparison, use_container_width=True, hide_index=True)
                 if held:
-                    st.warning("These items will be skipped:\n\n" + "\n".join(f"- {line}" for line in held))
+                    st.warning(
+                        "These items will be skipped and stay in the queue. If the name or PLU differs in Atlas, "
+                        "use **Match with Atlas** above.\n\n" + "\n".join(f"- {line}" for line in held)
+                    )
                 removal_jobs = [job for job in batch_jobs if job["remove"]]
                 if removal_jobs:
                     st.warning(
@@ -1936,7 +2328,6 @@ if active_workspace == "Publish":
                     use_container_width=True,
                     disabled=(
                         not batch_ready
-                        or too_many
                         or not approval_storage_ready
                         or approval_store is None
                         or not batch_jobs
@@ -1986,7 +2377,7 @@ if active_workspace == "Publish":
                         ])
                     st.rerun()
         else:
-            st.info("Tick one or more approved items above to review their live Atlas comparison and publish scope.")
+            st.info("Tick approved items above to publish them.")
 
     if already_verified:
         show_completed = st.toggle(
@@ -2021,7 +2412,7 @@ if active_workspace == "Publish":
                 if (hours is None or find or (row[0] and (now - row[0]).total_seconds() <= hours * 3600))
                 and find in f"{row[2]['item']} {row[2]['plu']} {row[2]['brand_tab']}".casefold()
             ]
-            noted = st.session_state.get("master_sheet_notes", {})
+            noted = bulk_state()["noted"]
             unnoted = [
                 (key, rec, payload) for _at, key, rec, payload in completed
                 if publish_note(payload) not in (str(rec.get("middleware_action") or "").strip(), noted.get(key))
@@ -2087,7 +2478,7 @@ if active_workspace == "Publish":
             "- Final allergen approval is saved once in Decisions · Review & Decide.\n"
             "- Hosted Playwright runs Chromium on the Streamlit server; it does not use the Mac's browser profile.\n"
             "- Complete the first UrbanPiper sign-in in the hosted browser screen. The hosted profile is then reused.\n"
-            f"- Up to {MAX_ITEMS_PER_RUN} final-approved products or modifiers can be published per run, one after another. The run stops if any live result is uncertain.\n"
+            f"- Up to {MAX_ITEMS_PER_RUN} items are reviewed on screen before publishing. Larger selections run in the background and only add warnings. A run stops if any live result is uncertain.\n"
             "- The app verifies the exact PLU and item name, applies only the calculated allergen-tag difference, "
             "preserves unrelated tags, saves, reloads and records the outcome in the Google Sheets audit register."
         )

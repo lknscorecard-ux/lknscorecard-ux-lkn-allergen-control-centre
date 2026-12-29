@@ -37,12 +37,6 @@ def keep_existing_warnings(required: dict[str, list[str]], removals: list[str]) 
     }
 
 
-def keys_to_select(shown: list[str], selected: set[str], limit: int = MAX_ITEMS_PER_RUN) -> list[str]:
-    """Return the shown keys that Select all should tick without passing the run limit."""
-    room = max(0, limit - len(selected))
-    return [key for key in shown if key not in selected][:room]
-
-
 def completion_label(payload: dict) -> str:
     """Describe a verified item without claiming a change that was not made."""
     label = "Updated and verified" if payload.get("urbanpiper_save_clicked") else "Up to date · no change needed"

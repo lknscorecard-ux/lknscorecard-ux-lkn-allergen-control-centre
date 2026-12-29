@@ -295,6 +295,15 @@ class UrbanPiperConnectionError(RuntimeError):
     """UrbanPiper browser or item interaction failed."""
 
 
+class AtlasMatchError(UrbanPiperConnectionError):
+    """No single Atlas entry has both the approved PLU and the approved name."""
+
+    def __init__(self, message: str, same_plu_names: list[str]):
+        super().__init__(message)
+        # Atlas names of the entries that do hold the approved PLU.
+        self.same_plu_names = list(same_plu_names)
+
+
 def default_profile_dir(app_dir: str | Path) -> Path:
     """Return a private, persistent UrbanPiper profile for the current OS user.
 
@@ -2233,11 +2242,12 @@ class _UrbanPiperBrowserSession:
                 "Check this item again. The item was not opened."
             )
         if len(matches) != 1:
-            raise UrbanPiperConnectionError(
+            raise AtlasMatchError(
                 f"Atlas {section.title()} search returned {len(matches)} exact matches "
                 f"for PLU {plu} / '{item_name}'. Visible results: {visible_titles[:20]}. "
                 "Check that the name and POS ID in Atlas match the approved source. "
-                "The item was not opened."
+                "The item was not opened.",
+                [row["title"] for row in rows if row["pos"].casefold() == plu.casefold()],
             )
 
         live_title, href = matches[0]["title"], matches[0]["href"]
@@ -2770,6 +2780,18 @@ class UrbanPiperBrowserConnector:
             self._operator_owner = operator_id
             self._operator_page_open = page_open
             self._operator_last_activity = now
+            return True
+
+    def transfer_operator(
+        self, from_id: str, to_id: str, page_open: Callable[[], bool] | None = None
+    ) -> bool:
+        """Hand the browser from its current owner to another holder in one step."""
+        with self._operator_lock:
+            if not to_id or self._operator_owner != from_id:
+                return False
+            self._operator_owner = to_id
+            self._operator_page_open = page_open
+            self._operator_last_activity = time.monotonic()
             return True
 
     def release_operator(self, operator_id: str) -> None:
