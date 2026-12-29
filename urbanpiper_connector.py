@@ -81,7 +81,11 @@ def collapse_duplicate_password_fields(fields: list[dict[str, Any]]) -> list[dic
 
 
 def is_human_verification_text(text: str) -> bool:
-    """Detect explicit CAPTCHA/image/audio challenge wording; never solve it automatically."""
+    """Detect explicit CAPTCHA/image/audio challenge wording; never solve it automatically.
+
+    The passive "protected by reCAPTCHA" badge asks nothing of the user, so the
+    product name alone is not a challenge.
+    """
     value = " ".join(str(text or "").split()).casefold()
     markers = (
         "image challenge",
@@ -91,7 +95,10 @@ def is_human_verification_text(text: str) -> bool:
         "select all images",
         "verify you are human",
         "security challenge",
-        "captcha",
+        "not a robot",
+        "complete the captcha",
+        "solve the captcha",
+        "enter the captcha",
     )
     return any(marker in value for marker in markers)
 
@@ -1370,6 +1377,15 @@ class _UrbanPiperBrowserSession:
                 ) from fallback_exc
             return self.page is not None and self.page.get_by_placeholder("Search", exact=True).count() == 1
 
+    @staticmethod
+    def _frame_is_shown(frame: Any) -> bool:
+        element = frame.frame_element()
+        box = element.bounding_box()
+        return bool(
+            element.is_visible() and box and box["width"] > 1 and box["height"] > 1
+            and box["x"] + box["width"] > 0 and box["y"] + box["height"] > 0
+        )
+
     def page_status(self) -> dict[str, Any]:
         self._sync_active_page()
         if not self.connected:
@@ -1405,6 +1421,9 @@ class _UrbanPiperBrowserSession:
         # cross-origin frame. Read visible text only; never interact with it.
         for frame in ([] if ready else self.page.frames[1:]):
                 try:
+                    # A challenge frame waits off-screen until it is really needed.
+                    if not self._frame_is_shown(frame):
+                        continue
                     body_text_parts.append(frame.locator("body").inner_text(timeout=700))
                 except Exception:
                     continue
