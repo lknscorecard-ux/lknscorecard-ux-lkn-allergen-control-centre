@@ -1763,18 +1763,36 @@ def show_kept_warnings(completed_records) -> None:
             "Atlas shows these allergens but the master sheet does not. Check the recipe and supplier labels, then "
             f"tick up to {MAX_ITEMS_PER_RUN} items and put them back in the queue. You confirm each removal there."
         )
-        version = hashlib.sha256("|".join(key for key, _rec, _held in kept).encode("utf-8")).hexdigest()[:12]
+        keys = [key for key, _rec, _held in kept]
+        version = hashlib.sha256("|".join(keys).encode("utf-8")).hexdigest()[:12]
+
+        def tick_kept(count):
+            draws = st.session_state.get("kept_warnings_ticks", {}).get("draws", 0) + 1
+            st.session_state["kept_warnings_ticks"] = {"version": version, "count": count, "draws": draws}
+
+        # A button press redraws the table with its new starting ticks.
+        ticks = st.session_state.get("kept_warnings_ticks", {})
+        start = ticks.get("count", 0) if ticks.get("version") == version else 0
+        fits = len(kept) <= MAX_ITEMS_PER_RUN
+        _space, all_col, none_col = st.columns([3, 1.3, 1.3])
+        all_col.button(
+            f"Select all ({len(kept)})" if fits else f"Select first {MAX_ITEMS_PER_RUN}", key="kept_warnings_all",
+            on_click=tick_kept, args=(min(len(kept), MAX_ITEMS_PER_RUN),), use_container_width=True,
+        )
+        none_col.button(
+            "Clear selection", key="kept_warnings_none", on_click=tick_kept, args=(0,), use_container_width=True
+        )
         edited = st.data_editor(
             [{
-                "Tick": False,
+                "Tick": position < start,
                 "Item": rec["item"],
                 "Extra warnings in Atlas": allergen_names(held),
                 "Allergens in master sheet": ", ".join(rec.get("allergens_present", [])) or "None identified",
                 "PLU": live_identity(rec)[0],
                 "Menu tab": rec["brand_tab"],
                 "Tags": ", ".join(held),
-            } for _key, rec, held in kept],
-            key=f"kept_warnings_{version}", hide_index=True, num_rows="fixed", use_container_width=True,
+            } for position, (_key, rec, held) in enumerate(kept)],
+            key=f"kept_warnings_{version}_{ticks.get('draws', 0)}", hide_index=True, num_rows="fixed", use_container_width=True,
             height=min(40 + 35 * len(kept), 390),
             disabled=["Item", "Extra warnings in Atlas", "Allergens in master sheet", "PLU", "Menu tab", "Tags"],
             column_config={"Tick": st.column_config.CheckboxColumn("Tick", width="small", pinned=True)},
