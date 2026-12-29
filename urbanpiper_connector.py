@@ -2171,13 +2171,22 @@ class _UrbanPiperBrowserSession:
         matches: list[dict[str, str]] = []
         rows: list[dict[str, str]] = []
         # Names repeat across brands, so an entry is found by its exact POS ID only.
-        search.fill("")
-        search.fill(plu)
-        search.press("Enter")
+        try:
+            # A search typed before the first list has loaded can be lost or overwritten.
+            links.first.wait_for(state="visible", timeout=5000)
+        except Exception:
+            pass
         started = time.monotonic()
-        previous = None
-        while time.monotonic() - started < 8.5:
+        submitted, attempts, previous = started, 0, None
+        while time.monotonic() - started < 25:
+            waited = time.monotonic() - submitted
+            if attempts == 0 or (waited >= 4 and attempts < 4):
+                search.fill("")
+                search.fill(plu)
+                search.press("Enter")
+                submitted, attempts, previous = time.monotonic(), attempts + 1, None
             self.page.wait_for_timeout(200)
+            waited = time.monotonic() - submitted
             rows = self._list_rows(links)
             matches = [
                 row for row in rows
@@ -2188,10 +2197,18 @@ class _UrbanPiperBrowserSession:
             # duplicate or a late refresh cannot be missed.
             filtered = bool(rows) and all(plu.casefold() in row["pos"].casefold() for row in rows)
             settled, previous = rows == previous, rows
-            if matches and settled and (filtered or time.monotonic() - started >= 1.5):
+            if matches and settled and (filtered or waited >= 1.5):
+                break
+            # The search clearly ran and Atlas has no such entry, or not under this name.
+            if settled and not matches and (filtered or not rows) and attempts >= 2 and waited >= 3:
                 break
         visible_titles = [row["title"] for row in rows]
 
+        if not matches and rows and not any(plu.casefold() in row["pos"].casefold() for row in rows):
+            raise UrbanPiperConnectionError(
+                f"Atlas did not apply the search for PLU {plu} and kept showing other items. "
+                "Check this item again. The item was not opened."
+            )
         if len(matches) != 1:
             raise UrbanPiperConnectionError(
                 f"Atlas {section.title()} search returned {len(matches)} exact matches "
