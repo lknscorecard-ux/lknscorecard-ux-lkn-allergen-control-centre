@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from typing import Any
+from typing import Any, Callable
 
 from allergen_engine import TAG_MAP, CEREAL_TAGS, NUT_TAGS
 
@@ -2706,18 +2706,31 @@ class UrbanPiperBrowserConnector:
         self._operator_owner: str | None = None
         self._operator_last_activity = 0.0
         self._operator_lease_seconds = 1800
+        # A closed or refreshed tab frees the browser after this quiet period.
+        self._operator_closed_grace_seconds = 10
+        self._operator_page_open: Callable[[], bool] | None = None
+        self._active_requests = 0
+        self._last_request_finished = float("-inf")
+
+    def _free_abandoned_browser(self, now: float) -> None:
+        """Drop the lock when its lease ended, or its page has gone and no work is running."""
+        if self._operator_owner is None:
+            return
+        abandoned = now - self._operator_last_activity > self._operator_lease_seconds
+        if not abandoned and self._operator_page_open is not None and not self._active_requests:
+            quiet = now - max(self._operator_last_activity, self._last_request_finished)
+            abandoned = quiet > self._operator_closed_grace_seconds and not self._operator_page_open()
+        if abandoned:
+            self._operator_owner = None
+            self._operator_page_open = None
+            self._operator_last_activity = 0.0
 
     def operator_status(self, operator_id: str) -> str:
         """Return owned, busy or available; refresh the current owner's lease."""
         operator_id = str(operator_id or "").strip()
         now = time.monotonic()
         with self._operator_lock:
-            if (
-                self._operator_owner is not None
-                and now - self._operator_last_activity > self._operator_lease_seconds
-            ):
-                self._operator_owner = None
-                self._operator_last_activity = 0.0
+            self._free_abandoned_browser(now)
             if self._operator_owner is None:
                 return "available"
             if self._operator_owner == operator_id:
@@ -2725,22 +2738,21 @@ class UrbanPiperBrowserConnector:
                 return "owned"
             return "busy"
 
-    def claim_operator(self, operator_id: str) -> bool:
-        """Claim the shared hosted browser for this Streamlit session."""
+    def claim_operator(self, operator_id: str, page_open: Callable[[], bool] | None = None) -> bool:
+        """Claim the shared hosted browser for this Streamlit session.
+
+        page_open reports whether the reviewer's browser tab is still connected.
+        """
         operator_id = str(operator_id or "").strip()
         if not operator_id:
             return False
         now = time.monotonic()
         with self._operator_lock:
-            if (
-                self._operator_owner is not None
-                and now - self._operator_last_activity > self._operator_lease_seconds
-            ):
-                self._operator_owner = None
-                self._operator_last_activity = 0.0
+            self._free_abandoned_browser(now)
             if self._operator_owner not in (None, operator_id):
                 return False
             self._operator_owner = operator_id
+            self._operator_page_open = page_open
             self._operator_last_activity = now
             return True
 
@@ -2825,17 +2837,27 @@ class UrbanPiperBrowserConnector:
             )
 
         response: queue.Queue = queue.Queue(maxsize=1)
-        self._commands.put((method, args, response))
+        # "_connected" is asked by every open page, so it does not count as the owner's work.
+        tracked = method != "_connected"
+        if tracked:
+            with self._operator_lock:
+                self._active_requests += 1
         wait_for = (
             self.command_timeout_seconds if timeout is None else timeout
         )
         try:
+            self._commands.put((method, args, response))
             succeeded, result = response.get(timeout=wait_for)
         except queue.Empty as exc:
             raise UrbanPiperConnectionError(
                 f"The UrbanPiper browser operation '{method}' timed out after "
                 f"{wait_for:g} seconds. Check the Atlas browser before retrying."
             ) from exc
+        finally:
+            if tracked:
+                with self._operator_lock:
+                    self._active_requests -= 1
+                    self._last_request_finished = time.monotonic()
 
         if succeeded:
             return result

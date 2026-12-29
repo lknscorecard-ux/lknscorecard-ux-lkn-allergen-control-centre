@@ -43,6 +43,26 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WORKBOOK = os.path.join(APP_DIR, "LKN_Demo_Data.xlsx")
 LKN_LOGO_B64_PATH = os.path.join(APP_DIR, "assets", "lkn_logo.webp.b64")
 
+def current_page_open_check():
+    """Return a check that tells whether this reviewer's tab is still connected."""
+    try:
+        from streamlit.runtime import get_instance
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        session_id = get_script_run_ctx().session_id
+        runtime = get_instance()
+    except Exception:
+        return None
+
+    def page_open() -> bool:
+        try:
+            return bool(runtime.is_active_session(session_id))
+        except Exception:
+            return True
+
+    return page_open
+
+
 @st.cache_resource
 def _shared_browser_slot(profile_dir: str, hosted: bool) -> dict:
     if hosted:
@@ -1467,7 +1487,7 @@ if active_workspace == "Publish":
                 type="primary",
                 use_container_width=True,
             ):
-                if hosted_browser.claim_operator(operator_id):
+                if hosted_browser.claim_operator(operator_id, current_page_open_check()):
                     st.rerun()
                 else:
                     st.warning("Another reviewer has claimed the hosted browser.")
@@ -1478,7 +1498,7 @@ if active_workspace == "Publish":
             use_container_width=True,
             disabled=operator_state == "busy" or browser_connected,
         ):
-            if not hosted_browser.claim_operator(operator_id):
+            if not hosted_browser.claim_operator(operator_id, current_page_open_check()):
                 st.warning("Another reviewer is using the hosted browser. Try again when they disconnect.")
             else:
                 try:
@@ -1599,8 +1619,11 @@ if active_workspace == "Publish":
         st.info(
             "The local UrbanPiper browser is in use by another session."
             if local_urbanpiper_mode
-            else "The hosted Atlas browser is locked by another reviewer. Their session is not visible or controllable from this page."
+            else "Only one person can publish at a time. If you refreshed or reopened this page, the lock is probably "
+            "yours: close your other tabs of this app, wait 10 seconds and check again. Otherwise ask your team who is publishing."
         )
+        if st.button("Check again", key="hosted_up_recheck_lock"):
+            st.rerun()
 
     st.markdown("---")
 
