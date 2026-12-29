@@ -1651,6 +1651,69 @@ def save_atlas_matches(confirmed, reviewer) -> bool:
     return True
 
 
+def remove_approvals(chosen, reviewer, reason) -> bool:
+    """Withdraw the approval of queued items; Atlas is not touched and the history is kept."""
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    note = f"Approval removed by {reviewer} before publishing." + (f" Reason: {reason}" if reason else "")
+    entries = [{
+        "key": review_key(rec),
+        "payload": {
+            "decision": "Approval removed — review again",
+            "reviewer": reviewer,
+            "reviewed_at": now,
+            "notes": note,
+            "approval_mode": "Removed from the publish queue",
+        },
+        "record": rec,
+        "source_label": source_label,
+        "workbook_fingerprint": workbook_fingerprint,
+        "prior_decision": "Approved for mapping",
+    } for rec in chosen]
+    if not approval_store.save_decisions(entries).get("audit_logged"):
+        return False
+    for entry in entries:
+        key = entry["key"]
+        stable_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        st.session_state["review_decisions"][key] = entry["payload"]
+        st.session_state[f"publish_queue_select_{stable_key}"] = False
+        for prefix in ("row_select_", "row_decision_", "row_note_"):
+            st.session_state.pop(f"{prefix}{key}", None)
+        st.session_state.get("publish_requeued", set()).discard(key)
+        bulk_state()["mismatches"].pop(key, None)
+    for state_key in ("publish_table", "review_table", "batch_review"):
+        st.session_state.pop(state_key, None)
+    return True
+
+
+def show_remove_approval(chosen) -> None:
+    """Ask who removes the approval of the ticked items, then remove it."""
+    with st.popover(
+        f"Remove approval ({len(chosen):,})" if chosen else "Remove approval",
+        disabled=not chosen or approval_store is None, use_container_width=True,
+    ):
+        names = [rec["item"] for rec in chosen]
+        st.markdown(f"**Remove the approval of {len(chosen):,} item(s)?**")
+        st.caption(
+            ", ".join(names[:8]) + (f" and {len(names) - 8:,} more" if len(names) > 8 else "")
+            + ". They leave this queue and go back to Decisions. Nothing changes in UrbanPiper."
+        )
+        reviewer = st.text_input("Your name", key="remove_approval_reviewer").strip()
+        reason = st.text_input("Reason (optional)", key="remove_approval_reason").strip()
+        if st.button(
+            f"Remove {len(chosen):,} approval(s)", key="remove_approval_confirm", type="primary",
+            use_container_width=True, disabled=not reviewer,
+        ):
+            try:
+                with st.spinner("Saving in the register…"):
+                    removed = remove_approvals(chosen, reviewer, reason)
+            except Exception:
+                removed = False
+            if removed:
+                st.toast(f"Approval removed from {len(chosen):,} item(s). They are back in Decisions.", icon="↩️")
+                st.rerun()
+            st.error("The register could not confirm this. Refresh approvals and check before trying again.")
+
+
 def show_atlas_matching(to_match, browser, can_search) -> None:
     """Let a person confirm items whose name or PLU differs between the sheet and Atlas."""
     known = bulk_state()["mismatches"]
@@ -2149,8 +2212,12 @@ if active_workspace == "Publish":
     if shown_candidates:
         shown_keys = [review_key(rec) for rec in shown_candidates]
         shown_statuses = [queue_status(rec) for rec in shown_candidates]
-        count_col, tick_col, untick_col = st.columns([4, 1.2, 1.2], vertical_alignment="bottom")
+        count_col, tick_col, untick_col, remove_col = st.columns([2.2, 1.2, 1.2, 1.5], vertical_alignment="bottom")
         count_col.caption(f"Showing {len(shown_candidates):,} of {len(publish_candidates):,} items in the queue.")
+        with remove_col:
+            show_remove_approval([
+                rec for rec in publish_candidates if st.session_state.get(publish_select_key(review_key(rec)))
+            ])
         tick_col.button(
             f"Select all ({len(shown_candidates):,})", key="publish_select_all",
             on_click=set_publish_ticks, args=(shown_keys, True), use_container_width=True,
@@ -2187,8 +2254,8 @@ if active_workspace == "Publish":
             height=min(40 + 35 * len(shown_candidates), 500),
             disabled=["Item", "Menu tab", "PLU", "Type", "Approved by", "Status"],
             column_config={
-                "Tick": st.column_config.CheckboxColumn("Tick", width="small"),
-                "Item": st.column_config.TextColumn("Item", width="large"),
+                "Tick": st.column_config.CheckboxColumn("Tick", width="small", pinned=True),
+                "Item": st.column_config.TextColumn("Item", width="medium"),
             },
         )
 
