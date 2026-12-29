@@ -32,6 +32,7 @@ from bulk_publish import BulkPublish
 from menu_batch import MenuBatchError, plan_menu_run
 from google_sheets_source import GoogleSheetsSourceError, GoogleSheetsWorkbook
 from master_sheet_notes import connect_master_sheet, publish_note, write_publish_notes
+from review_rows import review_rows
 from urbanpiper_connector import (
     AtlasMatchError,
     UrbanPiperBrowserConnector,
@@ -2829,22 +2830,19 @@ elif active_workspace == "Review & Decide":
                 st.session_state[f"row_select_{key}"] = ticked
             redraw_review_table()
 
-        def store_table_edits(editor_key, keys):
-            for position, changes in st.session_state[editor_key]["edited_rows"].items():
-                key = keys[int(position)]
-                if "Tick" in changes:
-                    st.session_state[f"row_select_{key}"] = bool(changes["Tick"])
-                if "Decision" in changes:
-                    st.session_state[f"row_decision_{key}"] = changes["Decision"] or "No change"
-                if "Note" in changes:
-                    st.session_state[f"row_note_{key}"] = changes["Note"] or ""
+        def store_row_edits(keys, edits):
+            for position, changes in edits.items():
+                key = keys[position]
+                for field, state_key in (("tick", "row_select_"), ("decision", "row_decision_"), ("note", "row_note_")):
+                    if field in changes:
+                        st.session_state[f"{state_key}{key}"] = changes[field]
 
         shown_keys = [review_key(rec) for rec in visible_records]
         shown_statuses = [status_for_row(rec) for rec in visible_records]
         count_col, tick_col, untick_col = st.columns([4, 1.2, 1.2], vertical_alignment="bottom")
         count_col.caption(
-            f"Showing all {len(visible_records):,} matching items. Tick items here, or choose a decision "
-            "directly in a row; a row with a decision counts as selected."
+            f"Showing all {len(visible_records):,} matching items. Choose decisions in the rows, "
+            "tick the items to action, then apply."
         )
         tick_col.button(
             f"Tick all ({len(visible_records):,})", key="review_tick_all",
@@ -2855,53 +2853,37 @@ elif active_workspace == "Review & Decide":
             on_click=tick_rows, args=(shown_keys, False), use_container_width=True,
         )
 
-        # The table keeps its own unsaved edits, so it is rebuilt only when its rows
-        # change or a button changes the ticks and decisions.
+        # The list keeps its own edits, so it is redrawn only when its rows change or a
+        # button changes the ticks and decisions.
         table = st.session_state.get("review_table")
         if table is None or table["keys"] != shown_keys or table["statuses"] != shown_statuses:
             st.session_state["review_table_version"] = st.session_state.get("review_table_version", 0) + 1
             table = st.session_state["review_table"] = {
                 "keys": shown_keys,
                 "statuses": shown_statuses,
-                "editor_key": f"review_table_{st.session_state['review_table_version']}",
+                "version": f"{uuid.uuid4().hex[:8]}-{st.session_state['review_table_version']}",
                 "rows": [{
-                    "Tick": bool(st.session_state.get(f"row_select_{key}", False)),
-                    "Item": rec["item"],
-                    "Menu tab": rec["brand_tab"],
-                    "PLU": rec["plu"] or "—",
-                    "Type": rec["item_type"],
-                    "Status": status,
-                    "Allergens": ", ".join(rec.get("allergens_present", [])) or "None identified",
-                    "Decision": st.session_state.get(f"row_decision_{key}", "No change"),
-                    "Note": st.session_state.get(
-                        f"row_note_{key}", st.session_state["review_decisions"].get(key, {}).get("notes", "")
-                    ),
+                    "item": rec["item"],
+                    "tab": rec["brand_tab"],
+                    "plu": rec["plu"] or "—",
+                    "type": rec["item_type"],
+                    "status": status,
+                    "actions": row_actions_for(rec),
+                    "note": st.session_state["review_decisions"].get(key, {}).get("notes", ""),
                 } for key, rec, status in zip(shown_keys, visible_records, shown_statuses)],
             }
-        st.data_editor(
-            table["rows"],
-            key=table["editor_key"],
-            on_change=store_table_edits,
-            args=(table["editor_key"], shown_keys),
-            hide_index=True,
-            num_rows="fixed",
-            use_container_width=True,
-            height=min(40 + 35 * len(visible_records), 640),
-            disabled=["Item", "Menu tab", "PLU", "Type", "Status", "Allergens"],
-            column_config={
-                "Tick": st.column_config.CheckboxColumn("Tick", width="small"),
-                "Item": st.column_config.TextColumn("Item", width="large"),
-                "Decision": st.column_config.SelectboxColumn(
-                    "Decision",
-                    options=[
-                        "No change", "Submit for approval", "Approve tags", "Hold — awaiting PLU",
-                        "Reject", "Keep on hold", "Return to review", "Confirm recipe-builder only",
-                    ],
-                    required=True,
-                    width="medium",
-                ),
-                "Note": st.column_config.TextColumn("Note", width="medium"),
-            },
+        current = {}
+        for position, key in enumerate(shown_keys):
+            state = {
+                field: st.session_state[f"{prefix}{key}"]
+                for field, prefix in (("tick", "row_select_"), ("decision", "row_decision_"), ("note", "row_note_"))
+                if st.session_state.get(f"{prefix}{key}") or (field == "note" and f"{prefix}{key}" in st.session_state)
+            }
+            if state:
+                current[str(position)] = state
+        review_rows(
+            table["rows"], current, table["version"],
+            on_edit=lambda edits: store_row_edits(shown_keys, edits),
         )
 
         # Items selected under another brand, filter or search stay part of the selection.
@@ -3311,7 +3293,17 @@ elif active_workspace == "Review & Decide":
                 st.info("Choose a decision for at least one selected row.")
 
     else:
-        st.info("No items match these filters.")
+        searching = bool(search.strip()) or item_type_filter != "All item types"
+        st.info(
+            f"No items under **{review_filter}** match this search or item type."
+            if searching else
+            f"There are no items under **{review_filter}** here. Of {len(brand_records):,} items: "
+            f"{approved_count:,} approved, {ready_count:,} ready for approval, {needs_review_count:,} need review, "
+            f"{awaiting_count:,} awaiting approval, {hold_count:,} on hold, {rejected_count:,} rejected."
+            + (" Approved items are published from **Publish Items**." if approved_count else "")
+        )
+        if review_filter != "All items" or searching:
+            st.button(f"Show all {len(brand_records):,} items", key="review_show_all", on_click=show_all_items)
 
     with st.expander("Current decisions · latest state", expanded=False):
         decision_rows = [{
