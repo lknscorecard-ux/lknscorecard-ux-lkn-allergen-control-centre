@@ -609,18 +609,41 @@ def calculate_tag_diff(
 SESSION_BACKUP_INTERVAL = 300
 
 
+_CHROMIUM_LOCK = threading.Lock()
+
+
+def chromium_installed(executable: str) -> bool:
+    """Check that Chromium and the separate headless build have both finished installing."""
+    path = Path(executable)
+    folder = next((parent for parent in path.parents if re.fullmatch(r"chromium-\d+", parent.name)), None)
+    if folder is None:
+        return path.is_file()
+    headless = folder.with_name(folder.name.replace("chromium-", "chromium_headless_shell-"))
+    return all((part / "INSTALLATION_COMPLETE").is_file() for part in (folder, headless))
+
+
+def install_chromium(executable: str, force: bool = False) -> str:
+    """Install Chromium once at a time; a second caller waits for the first download."""
+    with _CHROMIUM_LOCK:
+        if not force and chromium_installed(executable):
+            return ""
+        result = subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+        if result.returncode == 0:
+            return ""
+        return (result.stderr or result.stdout or "Chromium installation failed")[-1200:]
+
+
 def prepare_chromium() -> None:
     """Download Chromium in the background so the first connection need not wait for it."""
     def install() -> None:
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as playwright:
-                ready = Path(playwright.chromium.executable_path).is_file()
-            if not ready:
-                subprocess.run(
-                    [sys.executable, "-m", "playwright", "install", "chromium"],
-                    capture_output=True, timeout=300, check=False,
-                )
+                executable = playwright.chromium.executable_path
+            install_chromium(executable)
         except Exception:
             # Connecting installs it again and reports any problem.
             pass
@@ -731,20 +754,12 @@ class _UrbanPiperBrowserSession:
             # Streamlit Community Cloud installs the Python package from
             # requirements.txt, but not the Chromium binary itself. Install it
             # lazily on the hosted server the first time publishing is opened.
-            chromium_executable = Path(self._playwright.chromium.executable_path)
-            if not chromium_executable.is_file():
-                install = subprocess.run(
-                    [sys.executable, "-m", "playwright", "install", "chromium"],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    check=False,
+            executable = self._playwright.chromium.executable_path
+            problem = install_chromium(executable)
+            if problem and not Path(executable).is_file():
+                raise UrbanPiperConnectionError(
+                    "The hosted Playwright browser could not install Chromium: " + problem
                 )
-                if install.returncode != 0 or not chromium_executable.is_file():
-                    detail = (install.stderr or install.stdout or "Chromium installation failed")[-1200:]
-                    raise UrbanPiperConnectionError(
-                        "The hosted Playwright browser could not install Chromium: " + detail
-                    )
 
             browser_args = ["--disable-dev-shm-usage"]
             if self.hosted or sys.platform.startswith("linux"):
@@ -763,9 +778,17 @@ class _UrbanPiperBrowserSession:
                     context_options["viewport"] = {"width": 1200, "height": 800}
                 else:
                     context_options["no_viewport"] = not self.headless
-                self._context = self._playwright.chromium.launch_persistent_context(
-                    **context_options
-                )
+                try:
+                    self._context = self._playwright.chromium.launch_persistent_context(**context_options)
+                except Exception as exc:
+                    if "Executable doesn't exist" not in str(exc):
+                        raise
+                    problem = install_chromium(executable, force=True)
+                    if problem:
+                        raise UrbanPiperConnectionError(
+                            "The browser download did not finish. Wait a minute, then connect again. " + problem
+                        ) from exc
+                    self._context = self._playwright.chromium.launch_persistent_context(**context_options)
                 self._context_mode = "hosted-persistent-profile" if self.hosted else "persistent-profile"
             except Exception as primary_exc:
                 # Recovery path: start a clean browser context using the last
