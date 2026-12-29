@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.streamlit/secrets.toml
+.streamlit/
+urbanpiper_profile/
+*.png
+*.mov
+*.mp4
+*.log
+*.xlsx
+!LKN_Demo_Data.xlsx
+.DS_Store
+
+# Playwright authentication snapshots contain session cookies and must never be committed.
+**/urbanpiper_storage_state.json
+**/storage_state.json
