@@ -1651,6 +1651,14 @@ def save_atlas_matches(confirmed, reviewer) -> bool:
     return True
 
 
+APPROVAL_REMOVED = "Approval removed — review again"
+
+
+def reusable_note(saved: dict) -> str:
+    """Return the saved note, unless it only explains why an approval was removed."""
+    return "" if saved.get("decision") == APPROVAL_REMOVED else saved.get("notes", "")
+
+
 def remove_approvals(chosen, reviewer, reason) -> bool:
     """Withdraw the approval of queued items; Atlas is not touched and the history is kept."""
     now = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1658,7 +1666,7 @@ def remove_approvals(chosen, reviewer, reason) -> bool:
     entries = [{
         "key": review_key(rec),
         "payload": {
-            "decision": "Approval removed — review again",
+            "decision": APPROVAL_REMOVED,
             "reviewer": reviewer,
             "reviewed_at": now,
             "notes": note,
@@ -1712,6 +1720,73 @@ def show_remove_approval(chosen) -> None:
                 st.toast(f"Approval removed from {len(chosen):,} item(s). They are back in Decisions.", icon="↩️")
                 st.rerun()
             st.error("The register could not confirm this. Refresh approvals and check before trying again.")
+
+
+def allergen_names(tags) -> str:
+    """Turn platform tags such as allergen-CELERY and allergy-celery into one plain name."""
+    names = dict.fromkeys(str(tag).split("-", 1)[-1].replace("_", " ").casefold().capitalize() for tag in tags)
+    return ", ".join(names)
+
+
+def queue_for_removal(keys) -> None:
+    """Put the items back in the queue as the only ticked ones, ready for the reviewed flow."""
+    for state_key in list(st.session_state):
+        if str(state_key).startswith("publish_queue_select_"):
+            st.session_state[state_key] = False
+    st.session_state.setdefault("publish_requeued", set()).update(keys)
+    for key in keys:
+        stable_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        st.session_state[f"publish_queue_select_{stable_key}"] = True
+    # Filters could hide the items that were just added.
+    st.session_state["publish_item_type"], st.session_state["publish_brand"] = "All", "All brands"
+    st.session_state["publish_search"] = ""
+    # Start with the aggregators these items were last checked for.
+    used = {
+        platform for key in keys
+        for platform in st.session_state["review_decisions"].get(key, {}).get("urbanpiper_aggregator_scope") or []
+    }
+    st.session_state["batch_publish_platforms"] = [p for p in ("Deliveroo", "Just Eat", "Uber Eats") if p in used]
+    for state_key in ("publish_table", "batch_review"):
+        st.session_state.pop(state_key, None)
+
+
+def show_kept_warnings(completed_records) -> None:
+    """List live items with allergens the master sheet does not have, and let a person requeue them."""
+    kept = [
+        (review_key(rec), rec, held) for rec in completed_records
+        if (held := st.session_state["review_decisions"].get(review_key(rec), {}).get("urbanpiper_removals_held"))
+    ]
+    if not kept:
+        return
+    with st.expander(f"⚠️ Extra warnings kept · {len(kept):,}"):
+        st.caption(
+            "Atlas shows these allergens but the master sheet does not. Check the recipe and supplier labels, then "
+            f"tick up to {MAX_ITEMS_PER_RUN} items and put them back in the queue. You confirm each removal there."
+        )
+        version = hashlib.sha256("|".join(key for key, _rec, _held in kept).encode("utf-8")).hexdigest()[:12]
+        edited = st.data_editor(
+            [{
+                "Tick": False,
+                "Item": rec["item"],
+                "Extra warnings in Atlas": allergen_names(held),
+                "Allergens in master sheet": ", ".join(rec.get("allergens_present", [])) or "None identified",
+                "PLU": live_identity(rec)[0],
+                "Menu tab": rec["brand_tab"],
+                "Tags": ", ".join(held),
+            } for _key, rec, held in kept],
+            key=f"kept_warnings_{version}", hide_index=True, num_rows="fixed", use_container_width=True,
+            height=min(40 + 35 * len(kept), 390),
+            disabled=["Item", "Extra warnings in Atlas", "Allergens in master sheet", "PLU", "Menu tab", "Tags"],
+            column_config={"Tick": st.column_config.CheckboxColumn("Tick", width="small", pinned=True)},
+        )
+        chosen = [key for (key, _rec, _held), row in zip(kept, edited) if row["Tick"]]
+        too_many = len(chosen) > MAX_ITEMS_PER_RUN
+        if too_many:
+            st.warning(f"Tick at most {MAX_ITEMS_PER_RUN}. Each removal is confirmed one by one.")
+        st.button(
+            f"Put {len(chosen)} back in the queue to remove warnings", key="kept_warnings_requeue", type="primary",
+            on_click=queue_for_removal, args=(chosen,), disabled=not chosen or too_many,
+        )
 
 
 def show_atlas_matching(to_match, browser, can_search) -> None:
@@ -1877,15 +1952,7 @@ def show_bulk_summary(run) -> None:
                 hide_index=True, use_container_width=True,
             )
     if kept:
-        with st.expander(f"Extra warnings kept · {len(kept)} (check by hand)"):
-            st.caption(
-                "Atlas shows these allergens but the master sheet does not. Nothing was removed. To remove one, "
-                "check the recipe, then put the item back in the queue from Show completed items."
-            )
-            st.dataframe(
-                [{"Item": r["item"], "PLU": r["plu"], "Extra warnings": ", ".join(r["held"])} for r in kept],
-                hide_index=True, use_container_width=True,
-            )
+        st.caption(f"{len(kept)} item(s) kept extra warnings. See **Extra warnings kept** below the queue.")
     dismiss_col, resume_col, _space = st.columns([1, 2, 3])
     if dismiss_col.button("Dismiss", key="bulk_dismiss", use_container_width=True):
         bulk_state()["run"] = None
@@ -2258,6 +2325,8 @@ if active_workspace == "Publish":
                 "Item": st.column_config.TextColumn("Item", width="medium"),
             },
         )
+
+    show_kept_warnings(already_verified)
 
     if publish_candidates:
         # Items ticked under another filter stay part of the selection.
@@ -2936,7 +3005,7 @@ elif active_workspace == "Review & Decide":
                     "type": rec["item_type"],
                     "status": status,
                     "actions": row_actions_for(rec),
-                    "note": st.session_state["review_decisions"].get(key, {}).get("notes", ""),
+                    "note": reusable_note(st.session_state["review_decisions"].get(key, {})),
                 } for key, rec, status in zip(shown_keys, visible_records, shown_statuses)],
             }
         current = {}
@@ -3164,7 +3233,7 @@ elif active_workspace == "Review & Decide":
                 previous = st.session_state["review_decisions"].get(key, {})
                 note = str(
                     st.session_state.get(f"row_note_{key}", "")
-                    or previous.get("notes", "")
+                    or reusable_note(previous)
                     or bulk_note
                 ).strip()
                 payload = {
