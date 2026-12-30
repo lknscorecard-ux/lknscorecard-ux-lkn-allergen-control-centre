@@ -520,6 +520,8 @@ st.set_page_config(
 for applied_key in st.session_state.pop("applied_rows", []):
     st.session_state[f"row_select_{applied_key}"] = False
     st.session_state[f"row_decision_{applied_key}"] = "No change"
+    # A note belongs to the decision it was saved with, not to the next one.
+    st.session_state.pop(f"row_note_{applied_key}", None)
     st.session_state.pop("review_table", None)
 for kept_key in list(st.session_state):
     if str(kept_key).startswith(
@@ -906,6 +908,26 @@ def review_key(rec):
     return f"{workbook_fingerprint}|{rec['brand_tab']}|{rec['source_row']}|{rec['plu']}|{rec['item']}"
 
 
+def without_publish_result(saved: dict) -> dict:
+    """Drop what an earlier publish found, because a new decision needs a new live check."""
+    return {
+        field: value for field, value in saved.items()
+        if not field.startswith(("urbanpiper_", "kept_warnings_"))
+    }
+
+
+def missing_live_warnings(rec, saved) -> list[str]:
+    """List required warnings that were not live when Atlas was last read."""
+    live = saved.get("urbanpiper_readback_tags")
+    if saved.get("urbanpiper_update_status") != "Verified" or live is None:
+        return []
+    required = rec.get("required_tags") or {}
+    return [
+        tag for platform in saved.get("urbanpiper_aggregator_scope") or []
+        for tag in required.get(platform) or [] if tag not in live
+    ]
+
+
 def approval_is_outdated(rec, saved) -> bool:
     """An approval covers the allergens it was given for, not ones the app reads differently today."""
     approved = saved.get("expected_tags")
@@ -967,6 +989,9 @@ def apply_review_decisions(records):
         ):
             if field in saved:
                 rec[field] = saved[field]
+        if missing_live_warnings(rec, saved):
+            # Never call an item completed while a required warning is missing.
+            rec["urbanpiper_update_status"] = "Not verified — required warnings were missing at the last check"
         rec["manual_mapping_approved"] = False
         rec["mapping_approval_status"] = "Not approved"
 
@@ -1666,11 +1691,14 @@ def save_atlas_matches(confirmed, reviewer) -> bool:
 
 
 APPROVAL_REMOVED = "Approval removed — review again"
+RETURNED_TO_REVIEW = "Released from hold — review again"
+RETURNABLE_DECISIONS = ("Held — awaiting PLU", "Rejected — do not publish", "Confirmed recipe-builder only")
 
 
 def reusable_note(saved: dict) -> str:
-    """Return the saved note, unless it only explains why an approval was removed."""
-    return "" if saved.get("decision") == APPROVAL_REMOVED else saved.get("notes", "")
+    """Return the saved note, unless it only explains an earlier removal, rejection or return."""
+    ended = (APPROVAL_REMOVED, RETURNED_TO_REVIEW, "Rejected — do not publish")
+    return "" if saved.get("decision") in ended else saved.get("notes", "")
 
 
 def remove_approvals(chosen, reviewer, reason) -> bool:
@@ -3040,7 +3068,7 @@ elif active_workspace == "Review & Decide":
             )
             has_direct_plu = bool(str(rec.get("plu") or "").strip())
             row_actions = (
-                ["No change"]
+                ["No change", "Return to review"]
                 if rec["review_decision"] in (
                     "Confirmed recipe-builder only",
                     "Rejected — do not publish",
@@ -3170,7 +3198,7 @@ elif active_workspace == "Review & Decide":
             with bulk_col:
                 st.selectbox(
                     "Set decision for all selected",
-                    ["Choose…", "Submit for approval", "Approve tags", "Hold — awaiting PLU", "Reject"],
+                    ["Choose…", "Submit for approval", "Approve tags", "Return to review", "Hold — awaiting PLU", "Reject"],
                     key="bulk_decision",
                     on_change=set_selected_decisions,
                     args=(selected_records,),
@@ -3345,7 +3373,7 @@ elif active_workspace == "Review & Decide":
                     or bulk_note
                 ).strip()
                 payload = {
-                    **previous,
+                    **without_publish_result(previous),
                     "reviewer": reviewer_name.strip(),
                     "reviewed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                     "source_workbook": source_label,
@@ -3455,10 +3483,13 @@ elif active_workspace == "Review & Decide":
                             "from the approved LKN Master Google Sheet."
                         )
                     else:
-                        if previous.get("decision") != "Held — awaiting PLU":
-                            errors.append(f"{rec['item']}: this item is not currently on hold.")
+                        if previous.get("decision") not in RETURNABLE_DECISIONS:
+                            errors.append(f"{rec['item']}: this item is not on hold or rejected.")
                             continue
-                        payload["decision"] = "Released from hold — review again"
+                        payload["decision"] = RETURNED_TO_REVIEW
+                        payload["notes"] = note or f"Returned to review. Earlier decision: {previous['decision']}."
+                        for field in ("builder_only_confirmed", "scope_confirmed"):
+                            payload.pop(field, None)
                 else:
                     continue
 
