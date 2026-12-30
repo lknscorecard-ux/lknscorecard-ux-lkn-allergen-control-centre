@@ -299,6 +299,28 @@ def _parse_approved_recipe_text(raw_parts: list[str]) -> tuple[set[str], list[st
     return present, missing, warnings, source
 
 
+def _points_to_flavours(raw_parts: list[str]) -> bool:
+    """True when a recipe declaration only says that its flavours hold the allergens."""
+    return any(re.search(r"\bsee\s+(?:each|every|the)?\s*flavou?rs?\b", part or "", re.I) for part in raw_parts)
+
+
+def _ticked_allergens(row: list[Any]) -> tuple[set[str], bool]:
+    """Read the 14 allergen columns of a brand tab; the flag says every cell is filled in."""
+    cells = [_str(row[6 + i]) if len(row) > 6 + i else "" for i in range(len(ALLERGENS))]
+    return {allergen for allergen, cell in zip(ALLERGENS, cells) if cell == "\u2713"}, all(cells)
+
+
+def _flavour_cereals(ticked: set[str], flavours: list[str]) -> str:
+    """Name the cereals found in every flavour, for Just Eat's cereal-specific tags."""
+    # Dips are listed with the flavours, so only entries with every ticked allergen count.
+    texts = [
+        _direct_declared_text(text) for text in flavours
+        if ticked <= _parse_approved_recipe_text([text])[0]
+    ]
+    shared = [t for t in CEREAL_TAGS if texts and all(re.search(rf"\b{t}\b", text, re.I) for text in texts)]
+    return ", ".join(shared)
+
+
 def _make_tags(present: set[str], raw_text: str) -> dict[str, list[str]]:
     tags = {platform: [] for platform in TAG_MAP}
     for allergen in ALLERGENS:
@@ -406,18 +428,27 @@ def load_lkn_workbook(
 
         approved = xlsx.read_sheet("Approved data")
         pair_lookup: dict[str, dict[str, str]] = {}
+        flavour_lookup: dict[str, dict[str, list[str]]] = {}
         if len(approved) > 1:
             for col in range(0, min(len(approved[1]), 32), 2):
                 brand = _str(approved[1][col])
                 if not brand:
                     continue
                 lookup: dict[str, str] = {}
+                flavours: dict[str, list[str]] = {}
+                parent = ""
                 for row in approved[4:]:
                     item = _str(row[col] if col < len(row) else None)
                     decl = _str(row[col + 1] if col + 1 < len(row) else None)
                     if item:
                         lookup[item] = decl
+                        # Entries that start with an arrow belong to the item above them.
+                        if item.startswith("\u21b3"):
+                            flavours.setdefault(parent, []).append(decl)
+                        else:
+                            parent = item
                 pair_lookup[_norm(brand)] = lookup
+                flavour_lookup[_norm(brand)] = flavours
 
         # Build a PLU-only index across all brand tabs for duplicate detection.
         # This does not derive allergens or create records for unselected tabs.
@@ -447,6 +478,7 @@ def load_lkn_workbook(
         for sheet_name in selected_tabs:
             source_brand = BRAND_SHEET_TO_SOURCE[sheet_name]
             lookup = pair_lookup.get(_norm(source_brand), {})
+            flavours = flavour_lookup.get(_norm(source_brand), {})
             rows = xlsx.read_sheet(sheet_name)
 
             for row_number, row in enumerate(rows[5:], start=6):
@@ -479,6 +511,29 @@ def load_lkn_workbook(
                     missing_data.append("Recipe builder link could not be resolved: " + "; ".join(missing_lookup[:3]))
 
                 direct_text = " | ".join(_direct_declared_text(part) for part in raw_parts if part)
+                ticked, all_filled = _ticked_allergens(row)
+                if _points_to_flavours(raw_parts):
+                    # The matrix ticks what every flavour contains. "See each flavour" never means "none".
+                    if not all_filled:
+                        missing_data.append(
+                            "The recipe points to its flavours, but the allergen columns are not filled in"
+                        )
+                    present = ticked
+                    cereals = _flavour_cereals(ticked, [text for t in tokens for text in flavours.get(t, [])])
+                    direct_text = f"{', '.join(a for a in ALLERGENS if a in ticked)}, {cereals}"
+                    if "Cereals containing Gluten" in ticked and not cereals:
+                        map_warnings.append(
+                            "Just Eat requires a cereal-specific tag, but the flavours do not share one cereal"
+                        )
+                    if "Nuts" in ticked:
+                        map_warnings.append(
+                            "Just Eat requires a nut-specific tag, but the matrix only identifies tree nuts"
+                        )
+                unread = [a for a in ALLERGENS if a in ticked - present]
+                if unread:
+                    missing_data.append(
+                        "The brand tab ticks allergens that the recipe declaration does not show: " + ", ".join(unread)
+                    )
                 tags = _make_tags(present, direct_text)
                 plu_status, candidate_target_plu = classify_plu_target(
                     sheet_name, item_name, recipe_mapping, plu, middleware_status, middleware_action

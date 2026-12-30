@@ -906,11 +906,24 @@ def review_key(rec):
     return f"{workbook_fingerprint}|{rec['brand_tab']}|{rec['source_row']}|{rec['plu']}|{rec['item']}"
 
 
+def approval_is_outdated(rec, saved) -> bool:
+    """An approval covers the allergens it was given for, not ones the app reads differently today."""
+    approved = saved.get("expected_tags")
+    if saved.get("decision") not in ("Approved for mapping", "Checked — awaiting approval") or approved is None:
+        return False
+    current = rec.get("required_tags") or {}
+    return any(set(approved.get(p) or []) != set(current.get(p) or []) for p in {*approved, *current})
+
+
 def apply_review_decisions(records):
     """Apply blocker-review and final tag-approval decisions product by product."""
     decisions = st.session_state.setdefault("review_decisions", {})
     for rec in records:
         saved = decisions.get(review_key(rec), {})
+        rec["approval_outdated"] = approval_is_outdated(rec, saved)
+        if rec["approval_outdated"]:
+            # Neither the approval nor the earlier live check covers today's allergens.
+            saved = {"notes": "The allergens changed after this item was approved. Check and approve it again."}
         decision = saved.get("decision", "Pending")
         rec["review_decision"] = decision
         rec["reviewer"] = saved.get("reviewer", "")
@@ -1580,7 +1593,8 @@ def show_background_start(browser, operator_id, chosen, platforms, ready) -> Non
         "- Missing allergen warnings are **added**. No warning is ever removed; extra ones are listed for you to check.\n"
         "- Each item is saved, reloaded and verified before the next one starts.\n"
         "- Items that do not match Atlas are skipped and stay in the queue.\n"
-        "- The run pauses if a save cannot be confirmed, or if the master sheet changes.\n"
+        "- An item with an error stays in the queue and the next items are still published.\n"
+        "- The run pauses only if five items in a row fail, or if the master sheet changes.\n"
         f"- Expected time: roughly {duration_label(count * 10)} to {duration_label(count * 30)}."
     )
     if not platforms:
@@ -1722,6 +1736,9 @@ def show_remove_approval(chosen) -> None:
             st.error("The register could not confirm this. Refresh approvals and check before trying again.")
 
 
+AGGREGATORS = ("Deliveroo", "Just Eat", "Uber Eats")
+
+
 def allergen_names(tags) -> str:
     """Turn platform tags such as allergen-CELERY and allergy-celery into one plain name."""
     names = dict.fromkeys(str(tag).split("-", 1)[-1].replace("_", " ").casefold().capitalize() for tag in tags)
@@ -1745,24 +1762,62 @@ def queue_for_removal(keys) -> None:
         platform for key in keys
         for platform in st.session_state["review_decisions"].get(key, {}).get("urbanpiper_aggregator_scope") or []
     }
-    st.session_state["batch_publish_platforms"] = [p for p in ("Deliveroo", "Just Eat", "Uber Eats") if p in used]
+    st.session_state["batch_publish_platforms"] = [p for p in AGGREGATORS if p in used] or list(AGGREGATORS)
     for state_key in ("publish_table", "batch_review"):
         st.session_state.pop(state_key, None)
 
 
+def keep_warnings_reviewed(keys, records_by_key, reviewer) -> bool:
+    """Record that a person decided to keep these extra warnings; Atlas is not touched."""
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    entries = []
+    for key in keys:
+        base = dict(st.session_state["review_decisions"].get(key, {}))
+        held = list(base.get("urbanpiper_removals_held") or [])
+        entries.append({
+            "key": key,
+            "payload": {
+                **base,
+                "kept_warnings_reviewed": held,
+                "kept_warnings_reviewed_by": reviewer,
+                "kept_warnings_reviewed_at": now,
+                "approval_mode": f"Extra warnings kept after review by {reviewer}",
+            },
+            "record": records_by_key[key],
+            "source_label": source_label,
+            "workbook_fingerprint": workbook_fingerprint,
+            "prior_decision": base.get("decision", ""),
+        })
+    if not approval_store.save_decisions(entries).get("audit_logged"):
+        return False
+    for entry in entries:
+        st.session_state["review_decisions"][entry["key"]] = entry["payload"]
+    return True
+
+
 def show_kept_warnings(completed_records) -> None:
-    """List live items with allergens the master sheet does not have, and let a person requeue them."""
-    kept = [
-        (review_key(rec), rec, held) for rec in completed_records
-        if (held := st.session_state["review_decisions"].get(review_key(rec), {}).get("urbanpiper_removals_held"))
-    ]
-    if not kept:
+    """List live items with allergens the master sheet does not have, for removal or a decision to keep them."""
+    kept, reviewed = [], []
+    for rec in completed_records:
+        saved = st.session_state["review_decisions"].get(review_key(rec), {})
+        held = saved.get("urbanpiper_removals_held")
+        if held:
+            # A later check that finds another extra warning brings the item back.
+            done = set(held) <= set(saved.get("kept_warnings_reviewed") or [])
+            (reviewed if done else kept).append((review_key(rec), rec, held))
+    if not kept and not reviewed:
         return
     with st.expander(f"⚠️ Extra warnings kept · {len(kept):,}"):
         st.caption(
-            "Atlas shows these allergens but the master sheet does not. Check the recipe and supplier labels, then "
-            f"tick up to {MAX_ITEMS_PER_RUN} items and put them back in the queue. You confirm each removal there."
+            "Atlas shows these allergens but the master sheet does not. Check the recipe and supplier labels first. "
+            f"**To delete a warning:** tick up to {MAX_ITEMS_PER_RUN} items and put them back in the queue, where you "
+            "confirm each removal. **To keep the warnings:** tick any number and remove them from this list."
         )
+        if reviewed and st.toggle(f"Show {len(reviewed):,} already reviewed", key="kept_warnings_show_reviewed"):
+            kept = kept + reviewed
+        if not kept:
+            st.caption("Nothing left to review.")
+            return
         keys = [key for key, _rec, _held in kept]
         version = hashlib.sha256("|".join(keys).encode("utf-8")).hexdigest()[:12]
 
@@ -1773,11 +1828,15 @@ def show_kept_warnings(completed_records) -> None:
         # A button press redraws the table with its new starting ticks.
         ticks = st.session_state.get("kept_warnings_ticks", {})
         start = ticks.get("count", 0) if ticks.get("version") == version else 0
-        fits = len(kept) <= MAX_ITEMS_PER_RUN
-        _space, all_col, none_col = st.columns([3, 1.3, 1.3])
+        _space, first_col, all_col, none_col = st.columns([1.7, 1.3, 1.3, 1.3])
+        if len(kept) > MAX_ITEMS_PER_RUN:
+            first_col.button(
+                f"Select first {MAX_ITEMS_PER_RUN}", key="kept_warnings_first",
+                on_click=tick_kept, args=(MAX_ITEMS_PER_RUN,), use_container_width=True,
+            )
         all_col.button(
-            f"Select all ({len(kept)})" if fits else f"Select first {MAX_ITEMS_PER_RUN}", key="kept_warnings_all",
-            on_click=tick_kept, args=(min(len(kept), MAX_ITEMS_PER_RUN),), use_container_width=True,
+            f"Select all ({len(kept)})", key="kept_warnings_all",
+            on_click=tick_kept, args=(len(kept),), use_container_width=True,
         )
         none_col.button(
             "Clear selection", key="kept_warnings_none", on_click=tick_kept, args=(0,), use_container_width=True
@@ -1799,12 +1858,34 @@ def show_kept_warnings(completed_records) -> None:
         )
         chosen = [key for (key, _rec, _held), row in zip(kept, edited) if row["Tick"]]
         too_many = len(chosen) > MAX_ITEMS_PER_RUN
-        if too_many:
-            st.warning(f"Tick at most {MAX_ITEMS_PER_RUN}. Each removal is confirmed one by one.")
-        st.button(
+        requeue_col, keep_col = st.columns(2)
+        requeue_col.button(
             f"Put {len(chosen)} back in the queue to remove warnings", key="kept_warnings_requeue", type="primary",
-            on_click=queue_for_removal, args=(chosen,), disabled=not chosen or too_many,
+            on_click=queue_for_removal, args=(chosen,), disabled=not chosen or too_many, use_container_width=True,
+            help=f"At most {MAX_ITEMS_PER_RUN} at a time, because each removal is confirmed one by one.",
         )
+        if too_many:
+            requeue_col.caption(f"Tick at most {MAX_ITEMS_PER_RUN} to delete warnings.")
+        with keep_col.popover(
+            f"Keep warnings and remove {len(chosen)} from this list", disabled=not chosen or approval_store is None,
+            use_container_width=True,
+        ):
+            st.markdown(f"**Remove {len(chosen)} item(s) from this list?**")
+            st.caption("The warnings stay live in UrbanPiper. An item returns only if a new extra warning appears.")
+            reviewer = st.text_input("Your name", key="kept_warnings_reviewer").strip()
+            if st.button(
+                "Keep the warnings", key="kept_warnings_keep", type="primary", use_container_width=True,
+                disabled=not reviewer,
+            ):
+                try:
+                    saved = keep_warnings_reviewed(chosen, {key: rec for key, rec, _held in kept}, reviewer)
+                except Exception:
+                    saved = False
+                if saved:
+                    st.session_state.pop("kept_warnings_ticks", None)
+                    st.toast(f"{len(chosen)} item(s) removed from the list. Their warnings stay live.", icon="✅")
+                    st.rerun()
+                st.error("The register could not confirm this. Refresh approvals and check before trying again.")
 
 
 def show_atlas_matching(to_match, browser, can_search) -> None:
@@ -1959,8 +2040,17 @@ def show_bulk_summary(run) -> None:
     (st.success if len(done) == state["total"] else st.warning)(headline)
     if state["stopped_because"]:
         st.info(state["stopped_because"])
+    unmatched = sum("same_plu_names" in r for r in skipped)
+    if unmatched:
+        st.info(
+            f"{unmatched} item(s) have a different name or PLU in Atlas. Confirm them under **Match with Atlas** "
+            "below the queue, then publish them again."
+        )
     if check:
-        st.error("**Check these in Atlas now:** " + ", ".join(f"{r['item']} ({r['plu']})" for r in check), icon="🚨")
+        st.error(
+            "**Check these in Atlas now:**\n\n" + "\n".join(f"- **{r['item']}** ({r['plu']}): {r['detail']}" for r in check),
+            icon="🚨",
+        )
     if state["note_message"]:
         st.warning(state["note_message"])
     if skipped:
@@ -2369,10 +2459,10 @@ if active_workspace == "Publish":
             )
             if not batch_ready:
                 st.info("Connect UrbanPiper above and open Atlas Items first.")
+            st.session_state.setdefault("batch_publish_platforms", list(AGGREGATORS))
             batch_platforms = st.multiselect(
                 "Aggregators to update",
-                options=["Deliveroo", "Just Eat", "Uber Eats"],
-                default=[],
+                options=list(AGGREGATORS),
                 key="batch_publish_platforms",
             )
             batch_keys = [review_key(rec) for rec in selected_publish_records]
@@ -2633,7 +2723,7 @@ if active_workspace == "Publish":
             "- Final allergen approval is saved once in Decisions · Review & Decide.\n"
             "- Hosted Playwright runs Chromium on the Streamlit server; it does not use the Mac's browser profile.\n"
             "- Complete the first UrbanPiper sign-in in the hosted browser screen. The hosted profile is then reused.\n"
-            f"- Up to {MAX_ITEMS_PER_RUN} items are reviewed on screen before publishing. Larger selections run in the background and only add warnings. A run stops if any live result is uncertain.\n"
+            f"- Up to {MAX_ITEMS_PER_RUN} items are reviewed on screen before publishing. Larger selections run in the background and only add warnings. An item that needs checking is listed, and the other items continue.\n"
             "- The app verifies the exact PLU and item name, applies only the calculated allergen-tag difference, "
             "preserves unrelated tags, saves, reloads and records the outcome in the Google Sheets audit register."
         )

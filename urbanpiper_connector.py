@@ -1376,7 +1376,7 @@ class _UrbanPiperBrowserSession:
             self.page.goto(items_url, wait_until="domcontentloaded", timeout=90000)
             self.page.wait_for_timeout(900)
             self.items_url = items_url
-            return self.page.get_by_placeholder("Search", exact=True).count() == 1
+            return self._list_search_box() is not None
         except Exception:
             # Fall back to a visible window if this Mac cannot start background Chromium.
             try:
@@ -1407,7 +1407,7 @@ class _UrbanPiperBrowserSession:
                     "The first-login browser closed, but the background Atlas session could not start. "
                     "Reconnect in visible mode and sign in again."
                 ) from fallback_exc
-            return self.page is not None and self.page.get_by_placeholder("Search", exact=True).count() == 1
+            return self.page is not None and self._list_search_box() is not None
 
     @staticmethod
     def _frame_is_shown(frame: Any) -> bool:
@@ -1436,7 +1436,6 @@ class _UrbanPiperBrowserSession:
 
         current_url = self.page.url if self.page is not None else ""
         current_title = self.page.title() if self.page is not None else ""
-        search_count = self.page.get_by_placeholder("Search", exact=True).count()
         # The exact Atlas /items route is authoritative. The Ordermark business
         # switcher can expose a Search field too, but it never uses this route.
         # Search-field uniqueness is checked separately immediately before a query.
@@ -2030,6 +2029,40 @@ class _UrbanPiperBrowserSession:
         except Exception:
             return False
 
+    def _list_search_box(self) -> Any | None:
+        """Return the list's own Search box, or None when it cannot be told apart.
+
+        Atlas can draw another box with the same placeholder at any moment. Only the
+        list's box is a labelled Atlas input. The element itself is returned, so a box
+        that appears later cannot make it ambiguous.
+        """
+        boxes = [
+            box for box in self.page.get_by_placeholder("Search", exact=True).element_handles()
+            if box.is_visible()
+        ]
+        if len(boxes) > 1:
+            boxes = [box for box in boxes if box.evaluate("el => el.classList.contains('at-input--label')")]
+        return boxes[0] if len(boxes) == 1 else None
+
+    def _submit_search(self, text: str, section: str) -> None:
+        """Type into the list's Search box, finding it again if Atlas redraws it."""
+        for attempt in range(3):
+            search = self._list_search_box()
+            if search is not None:
+                try:
+                    search.fill("")
+                    search.fill(text)
+                    search.press("Enter")
+                    return
+                except Exception:
+                    if attempt == 2:
+                        raise
+            self.page.wait_for_timeout(500)
+        raise UrbanPiperConnectionError(
+            f"Could not uniquely identify the Atlas {section.title()} search field. "
+            "Check this item again. The item was not opened."
+        )
+
     def _require_items_page(self) -> None:
         self._sync_active_page()
         if self.connected and self.headless:
@@ -2195,10 +2228,6 @@ class _UrbanPiperBrowserSession:
         self._open_section_list(section)
         self._dismiss_existing_item_editor()
 
-        search = self.page.get_by_placeholder("Search", exact=True)
-        if search.count() != 1:
-            raise UrbanPiperConnectionError(f"Could not uniquely identify the Atlas {section.title()} search field.")
-
         links = self.page.locator(f"a[href^='/{section}/edit/']")
         matches: list[dict[str, str]] = []
         rows: list[dict[str, str]] = []
@@ -2213,9 +2242,7 @@ class _UrbanPiperBrowserSession:
         while time.monotonic() - started < 25:
             waited = time.monotonic() - submitted
             if attempts == 0 or (waited >= 4 and attempts < 4):
-                search.fill("")
-                search.fill(plu)
-                search.press("Enter")
+                self._submit_search(plu, section)
                 submitted, attempts, previous = time.monotonic(), attempts + 1, None
             self.page.wait_for_timeout(200)
             waited = time.monotonic() - submitted
@@ -2661,6 +2688,17 @@ class _UrbanPiperBrowserSession:
             tag for tag in initial_diff["preserve"]
             if tag not in verified["selected_tags"]
         ]
+        # Atlas completes a warning across platforms by itself when it saves, such as
+        # adding allergen-MUSTARD beside allergen-mustard. A warning that was not there
+        # before is an extra one to report; one that should have gone is a failed removal.
+        earlier = {_strip_platform_suffix(tag) for tag in before["selected_tags"]}
+        atlas_added = [
+            tag for tag in verified_diff["remove"] if _strip_platform_suffix(tag) not in earlier
+        ]
+        verified_diff = {
+            **verified_diff,
+            "remove": [tag for tag in verified_diff["remove"] if tag not in atlas_added],
+        }
         is_verified = (
             not verified_diff["add"]
             and not verified_diff["remove"]
@@ -2673,6 +2711,7 @@ class _UrbanPiperBrowserSession:
             "verified": verified,
             "verified_diff": verified_diff,
             "missing_preserved": missing_preserved,
+            "atlas_added": atlas_added,
             "is_verified": is_verified,
         }
 

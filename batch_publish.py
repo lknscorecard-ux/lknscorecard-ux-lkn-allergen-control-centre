@@ -44,6 +44,17 @@ def completion_label(payload: dict) -> str:
     return label + (f" · extra warnings kept: {', '.join(held)}" if held else "")
 
 
+def difference_detail(automated: dict) -> str:
+    """Name what Atlas shows after saving that does not match the approval."""
+    diff = automated["verified_diff"]
+    parts = [
+        ("Still missing", [tag for tag, _platform, _option in diff["add"]]),
+        ("Still there", diff["remove"]),
+        ("Lost", automated["missing_preserved"]),
+    ]
+    return "Atlas still shows tag differences. " + " ".join(f"{name}: {', '.join(tags)}." for name, tags in parts if tags)
+
+
 def summarise(record: dict, platforms: list[str], outcome: str, automated: dict | None = None, detail: str = "") -> dict:
     """Describe one result for the confirmation banner."""
     diff = ((automated or {}).get("staged") or {}).get("diff") or {}
@@ -62,6 +73,7 @@ def summarise(record: dict, platforms: list[str], outcome: str, automated: dict 
 
 def success_payload(base: dict, platforms: list[str], automated: dict, held: list[str] = ()) -> dict:
     verified, save, diff = automated["is_verified"], automated["save"], automated["verified_diff"]
+    held = [*held, *automated.get("atlas_added", [])]
     return {
         **base,
         "decision": "Approved for mapping",
@@ -77,7 +89,7 @@ def success_payload(base: dict, platforms: list[str], automated: dict, held: lis
         "urbanpiper_missing_required_tags": [f"{tag} ({platform})" for tag, platform, _ in diff["add"]],
         "urbanpiper_unwanted_allergen_tags": diff["remove"],
         "urbanpiper_missing_preserved_tags": automated["missing_preserved"],
-        "urbanpiper_removals_held": list(held),
+        "urbanpiper_removals_held": held,
         "urbanpiper_update_status": (
             "Incomplete — tag differences remain" if not verified
             else "Verified"
@@ -112,7 +124,7 @@ def run_batch(
     still_owner: Callable[[], bool],
     on_progress: Callable[[int, dict], None] = lambda index, job: None,
 ) -> list[dict]:
-    """Publish jobs in order and stop as soon as any live outcome is uncertain.
+    """Publish jobs in order and stop as soon as a save cannot be read back.
 
     Each job holds: record, base (saved approval payload), platforms, required
     (scoped tags) and reviewed_tags (the live tags shown to the reviewer).
@@ -156,11 +168,11 @@ def run_batch(
 
         logged = persist(job, success_payload(job["base"], platforms, automated, job.get("held", [])))
         if not automated["is_verified"]:
-            results.append(summarise(record, platforms, "check", automated, "Atlas still shows tag differences."))
-            halted = "an earlier item needs checking in Atlas"
+            # The live tags are known and reported, so the other items can go on.
+            results.append(summarise(record, platforms, "check", automated, difference_detail(automated)))
         else:
             outcome = "published" if automated["save"]["save_clicked"] else "already_correct"
-            held = ", ".join(job.get("held", []))
+            held = ", ".join([*job.get("held", []), *automated.get("atlas_added", [])])
             results.append(summarise(
                 record, platforms, outcome, automated,
                 f"Extra warnings kept live: {held}." if held else "",

@@ -10,13 +10,15 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-from batch_publish import failure_payload, keep_existing_warnings, live_identity, success_payload, summarise
+from batch_publish import difference_detail, failure_payload, keep_existing_warnings, live_identity, success_payload, summarise
 from urbanpiper_connector import AtlasMatchError, calculate_tag_diff
 
 APPROVAL_CHECK_SECONDS = 120
 SOURCE_CHECK_SECONDS = 600
 NOTE_EVERY = 10
 # A missing item is a problem with that item; other failures suggest Atlas itself has a problem.
+# An item with an error stays in the queue and the run goes on. Only five errors in a
+# row pause it, because then Atlas itself is not responding.
 STRIKE_LIMIT, STRIKES_MISSING, STRIKES_OTHER = 15, 1, 3
 FINISHED = ("published", "already_correct")
 
@@ -110,7 +112,7 @@ class BulkPublish:
                     self._note(unnoted)
                     unnoted = []
                 if not reason and strikes >= STRIKE_LIMIT:
-                    reason = "Several items in a row could not be published. Check the UrbanPiper connection, then resume."
+                    reason = "Several items in a row could not be published or confirmed. Check them and the UrbanPiper connection, then resume."
                 if reason:
                     break
         except Exception as exc:
@@ -187,26 +189,24 @@ class BulkPublish:
             unchanged = error.startswith("Stopped before Save")
             payload = failure_payload(job["base"], platforms, error)
             logged = self.persist(job, payload)
-            reason = (
-                f"{record['item']} may have been saved but could not be confirmed. Check it in Atlas before you resume."
-                if not unchanged
-                else "" if logged
-                else "The approval register could not be saved. Check Google Sheets, then resume."
+            reason = "" if logged else "The approval register could not be saved. Check Google Sheets, then resume."
+            return (
+                summarise(record, platforms, "not_changed" if unchanged else "check", detail=error[:350]),
+                payload, reason, STRIKES_OTHER,
             )
-            outcome = "not_changed" if unchanged else "check"
-            return summarise(record, platforms, outcome, detail=error[:350]), payload, reason, STRIKES_OTHER
 
         payload = success_payload(job["base"], platforms, automated, held)
         logged = self.persist(job, payload)
         if not automated["is_verified"]:
+            reason = "" if logged else "The approval register could not be saved. Check Google Sheets, then resume."
             return (
-                summarise(record, platforms, "check", automated, "Atlas still shows tag differences."), payload,
-                f"{record['item']} still shows tag differences in Atlas. Check it before you resume.", 0,
+                summarise(record, platforms, "check", automated, difference_detail(automated)),
+                payload, reason, 0,
             )
         result = summarise(
             record, platforms, "published" if automated["save"]["save_clicked"] else "already_correct", automated
         )
-        result["held"] = list(held)
+        result["held"] = [*held, *automated.get("atlas_added", [])]
         if not logged:
             result["detail"] = "The register could not be saved; record this change manually."
             return result, payload, "The approval register could not be saved. Check Google Sheets, then resume.", 0
