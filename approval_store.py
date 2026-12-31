@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -56,6 +58,69 @@ class ApprovalRegisterError(RuntimeError):
     """Raised when the Google Sheets approval register cannot be used."""
 
 
+RETRY_DELAYS = (2, 5, 10)
+
+
+def _status_code(exc: BaseException) -> int | None:
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) or getattr(exc, "code", None)
+
+
+def _is_temporary(exc: BaseException) -> bool:
+    """Rate limits, Google-side errors and dropped connections clear by themselves."""
+    if isinstance(exc, PermissionError):
+        return False
+    if _status_code(exc) in (429, 500, 502, 503, 504):
+        return True
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    return bool(names & {"ConnectionError", "Timeout", "TransportError", "ChunkedEncodingError"})
+
+
+def _retry(action):
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            return action()
+        except Exception as exc:
+            if delay is None or not _is_temporary(exc):
+                raise
+            time.sleep(delay)
+
+
+def spreadsheet_key(value: str) -> str:
+    """Accept a spreadsheet ID or the full link to the sheet."""
+    match = re.search(r"/d/([A-Za-z0-9_-]+)", value)
+    return match.group(1) if match else value.strip()
+
+
+def connection_problem(exc: BaseException, spreadsheet_id: str, email: str) -> str:
+    """Explain why the register could not be used, without exposing credentials."""
+    ending = f"…{spreadsheet_id[-6:]}"
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    code = _status_code(exc)
+    detail = str(exc.__cause__ if isinstance(exc, PermissionError) and exc.__cause__ else exc)[:300]
+    if "has not been used in project" in detail or "is disabled" in detail:
+        reason = "The Google Sheets API is switched off in the service account's Google Cloud project."
+    elif isinstance(exc, PermissionError) or code == 403:
+        reason = f"Google refused access. Share the register sheet with {email} as Editor."
+    elif "SpreadsheetNotFound" in names or code == 404:
+        reason = "No sheet has this ID. Correct register_spreadsheet_id in the app's Secrets."
+    elif "RefreshError" in names:
+        reason = (
+            f"Google rejected the key for {email}. It was probably deleted or replaced. "
+            "Create a new key and update gcp_service_account in the app's Secrets."
+        )
+    elif names & {"MalformedError", "ValueError"}:
+        reason = "The service-account key in the app's Secrets is incomplete or was pasted incorrectly."
+        detail = type(exc).__name__
+    elif code == 429:
+        reason = "Google's limit for reading sheets was reached. Wait one minute, then try again."
+    elif _is_temporary(exc):
+        reason = "Google Sheets did not respond. Wait one minute, then try again."
+    else:
+        reason = "The register sheet could not be opened."
+    return f"{reason} (Register ID ends {ending} · account {email} · {type(exc).__name__}: {detail})"
+
+
 def _column_name(number: int) -> str:
     """Convert a 1-based column number to its Google Sheets A1 name."""
     result = ""
@@ -96,6 +161,7 @@ class GoogleSheetsApprovalStore:
         if not service_account_info or not service_account_info.get("client_email"):
             raise ApprovalRegisterError("The Google service-account details are incomplete.")
 
+        key = spreadsheet_key(spreadsheet_id)
         try:
             import gspread
             from google.oauth2.service_account import Credentials
@@ -104,18 +170,11 @@ class GoogleSheetsApprovalStore:
                 service_account_info,
                 scopes=["https://www.googleapis.com/auth/spreadsheets"],
             )
-            client = gspread.authorize(credentials)
-            spreadsheet = client.open_by_key(spreadsheet_id)
+            spreadsheet = _retry(lambda: gspread.authorize(credentials).open_by_key(key))
+            tabs = {tab.title: tab for tab in _retry(spreadsheet.worksheets)}
 
             def get_or_create(title: str, columns: int):
-                try:
-                    return spreadsheet.worksheet(title)
-                except gspread.WorksheetNotFound:
-                    return spreadsheet.add_worksheet(
-                        title=title,
-                        rows=5000,
-                        cols=columns,
-                    )
+                return tabs.get(title) or spreadsheet.add_worksheet(title=title, rows=5000, cols=columns)
 
             current = get_or_create("Current Decisions", len(CURRENT_HEADERS))
             audit = get_or_create("Audit Log", len(AUDIT_HEADERS))
@@ -124,18 +183,15 @@ class GoogleSheetsApprovalStore:
             raise
         except Exception as exc:
             raise ApprovalRegisterError(
-                "Could not connect to the Google Sheet. Check the spreadsheet ID, "
-                "service-account credentials and Editor sharing permission."
+                connection_problem(exc, key, service_account_info["client_email"])
             ) from exc
 
     @staticmethod
     def _ensure_headers(worksheet: Any, expected: list[str], title: str) -> None:
-        rows = worksheet.get_all_values()
-        # gspread returns [[]] for a tab with no content.
-        if not any(any(row) for row in rows):
+        actual = list(_retry(lambda: worksheet.row_values(1)))[:len(expected)]
+        if not any(actual) and not any(any(row) for row in _retry(worksheet.get_all_values)):
             worksheet.append_row(expected, value_input_option="RAW")
             return
-        actual = rows[0][:len(expected)]
         if actual != expected:
             raise ApprovalRegisterError(
                 f'The "{title}" tab already exists but its headers do not match. '
@@ -144,8 +200,8 @@ class GoogleSheetsApprovalStore:
 
     def load_decisions(self, workbook_fingerprint: str) -> dict[str, dict[str, Any]]:
         """Load current state, preferring the append-only audit event as the durable record."""
-        rows = self.current.get_all_values()
-        audit_rows = self.audit.get_all_values()
+        rows = _retry(self.current.get_all_values)
+        audit_rows = _retry(self.audit.get_all_values)
         decisions: dict[str, dict[str, Any]] = {}
 
         # The audit log is the durable source of truth for any item that has an

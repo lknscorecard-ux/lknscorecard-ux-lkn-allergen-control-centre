@@ -756,7 +756,7 @@ def csv_bytes(rows, fields):
     return buf.getvalue().encode("utf-8-sig")
 
 
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(show_spinner="Connecting to the approval register…")
 def cached_google_sheets_store(spreadsheet_id: str, service_account_json: str):
     """Keep one authenticated Sheets client per register and service account."""
     service_account_info = json.loads(service_account_json)
@@ -828,6 +828,11 @@ def refresh_google_sheets_decisions():
     """Reload the source sheet and approval register on the next app rerun."""
     st.session_state.pop("google_sheets_loaded_fingerprint", None)
     cached_google_sheets_analysis.clear()
+
+
+def reconnect_register():
+    st.session_state.pop("google_sheets_loaded_fingerprint", None)
+    cached_google_sheets_store.clear()
 
 
 def get_google_sheets_store():
@@ -1336,11 +1341,11 @@ if approval_store is not None:
         st.session_state["bulk_saved_seen"] = saved_count
         saved_decision_count = len(st.session_state.get("review_decisions", {}))
         approval_storage_ready = True
-    except Exception:
+    except Exception as exc:
         approval_store = None
         approval_store_error = (
-            "Could not read the Current Decisions tab. Check the tab headers and "
-            "Google Sheets sharing permissions."
+            "The saved decisions could not be read. Wait one minute, then try again. "
+            f"({type(exc).__name__}: {str(exc)[:300]})"
         )
 
 # Keep the whole source intact, but let reviewers remove selected tabs from every
@@ -1462,6 +1467,11 @@ if active_workspace != "Publish":
             "Google Sheets approval register is not connected. Saving verification and approval "
             "decisions is disabled so decisions are not presented as permanently saved. "
             + approval_store_error
+        )
+        st.button(
+            "Try connecting again",
+            key="reconnect_register",
+            on_click=reconnect_register,
         )
 
     k1, k2, k3, k4 = st.columns(4)
